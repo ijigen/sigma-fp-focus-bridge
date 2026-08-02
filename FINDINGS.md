@@ -45,6 +45,22 @@ on a flat target the same measurement produces a **bump** centred on focus, the
 same sign on both sides. What the first sweep measured was the colour of
 whatever happened to be in focus at each position, not a property of the lens.
 
+**Retested on a 28mm F1.4, wide open.** A fast prime is where axial CA usually
+shows, and the 45mm F2.8 could have been too slow to reveal it. Flat colourful
+target, 25-unit steps, parabolic peak per channel:
+
+```
+R focus  5650.8
+G focus  5650.2
+B focus  5651.4     ← R and B differ by 0.6 units, on a travel of 11128
+```
+
+None here either. R−B stays positive across the whole sweep and, normalised by
+luminance, forms a valley centred on focus — the same-sign-both-sides shape that
+the false positive above warns about. **Optical direction is closed on both
+lenses tested.** What remains for direction: occlusion, and the subject's own
+motion.
+
 **Spherical aberration.** The defocus curve near focus is symmetric:
 
 ```
@@ -124,6 +140,42 @@ be. Move that way and stop at the peak. Nothing reverses, so nothing hunts.
 Other ordinal cues, all of which give a side rather than a distance: relative
 size of a known object, height in frame under a level camera, motion parallax
 when the camera moves.
+
+---
+
+## Defocus magnitude from one frame
+
+Absolute sharpness cannot say how far out of focus something is — it scales with
+whatever contrast the scene happens to have. A *relative* measure can: blur the
+frame again and see how much gradient it loses. A sharp frame loses a lot, an
+already-blurred one loses little, and the ratio divides the scene contrast out.
+
+28mm F1.4 wide open, same sweep, centre 60%:
+
+| Defocus (units) | Metric | | Defocus | Metric |
+|---|---|---|---|---|
+| −450 | 0.101 | | +50 | 0.376 |
+| −300 | 0.144 | | +150 | 0.273 |
+| −150 | 0.267 | | +250 | 0.174 |
+| −50 | 0.378 | | +350 | 0.116 |
+| 0 | **0.394** | | +450 | 0.100 |
+
+Smooth and monotone in |defocus| out to ±450 units, which is more than four
+times the depth of field at f/1.4 (±100 units). **One frame gives the magnitude
+of the error, with no wobble at all.**
+
+It does not give the sign. Same defocus on either side differs by −0.003,
++0.008, −0.004 at ±100/200/300 — noise, and not even a consistent sign. That
+agrees with the spherical-aberration result above.
+
+So the pair is: magnitude from blur, sign from somewhere else. The subject's own
+motion supplies it — while tracking, focus is already moving, so the change in
+this metric across frames is a gradient that costs nothing. The deliberate
+wobble was only ever needed because a still subject provides no modulation.
+
+⚠️ The peak value is scene-dependent (a soft-edged scene peaks lower), so the
+metric→units map is not universal. What transfers is the *shape*; the scale has
+to be normalised per subject.
 
 ---
 
