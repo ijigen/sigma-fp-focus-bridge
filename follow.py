@@ -22,7 +22,9 @@ import time
 import numpy as np
 from PIL import Image
 
+import defocus
 import detect
+import predict
 import lens
 from client import FrameStream, Motion, request, set_position
 from track import fast_scan
@@ -54,12 +56,29 @@ FOCAL_M_LENS, COC_M = 0.045, 0.030e-3
 
 #: 相機管線延遲，影格要這麼久才反映新位置
 PIPELINE_MS = 195
-#: 位置變化的速率上限（單位／秒）。拉焦要看起來是人拉的。
-MAX_SLEW = 400.0
+#: 位置變化的速率上限（單位／秒）。拉焦要看起來是人拉的，不是硬體限制 ——
+#: 實測馬達跑得到 19000–21500 單位/秒。
+#:
+#: 原本是 400，而人正常走動就要 600 以上，所以它一直在飽和：主體以 −584
+#: 單位/秒移動時，跟焦誤差一路擴大到 −247，而 f/1.4 的景深只有 ±100。
+#: 限速的目的是不要看起來像在抽動，不是慢到跟不上人走路。
+MAX_SLEW = 2500.0
 #: 小於這個距離就不動 —— 每次微幅修正都是一次 PTP 交易和一次馬達動作。
 DEADBAND = 12.0
+#: 臉寬每秒最多變多少像素。超過就是偵測錯了，不是人在動。
+#:
+#: 物理上限：臉寬的變化率 = 臉寬 × 速度 / 距離。一個人以 2 m/s 在 1 m 處移動、
+#: 臉寬 300px，就是 600 px/秒。實測抓到 134→290px 出現在同一幀之內，換算
+#: 4700 px/秒 —— 那是偵測框跳到別的東西上，而它會變成目標位置 1651 單位的
+#: 跳動，遠超過景深。
+MAX_WIDTH_RATE = 900.0
+
 #: 臉寬的低通。偵測框每張都會抖幾個像素，直接餵進幾何會變成持續的抖動。
-WIDTH_SMOOTHING = 0.75
+#:
+#: 原本是 0.75，在 10 次/秒的決策速率下等效延遲約 300 ms —— 為了消雜訊加的
+#: 東西反過來變成最大的誤差來源。現在平滑主要交給 predict.py 的線性擬合，
+#: 那個同時做到平滑和消滯後，指數平滑只能二選一。
+WIDTH_SMOOTHING = 0.35
 #: 臉不見之後，要等多久才放棄並改對場景。
 #:
 #: 拍片時人轉個身、低頭、走出畫面一下再回來是常態，而那段時間裡焦點
@@ -198,6 +217,21 @@ def sharpness(jpeg, box=None):
                   + np.abs(np.diff(a, axis=0)).mean()) / mean)
 
 
+def fresh_with_meta(stream, timeout=1.0):
+    """收一張影格，連同它的 metadata。
+
+    模糊值必須配到**拍攝當下**的位置，不是現在的位置 —— 管線延遲 195 ms，
+    這段時間裡運動執行緒以 60/s 在推，配錯的話拋物線會被抹平。
+    """
+    until = time.time() + timeout
+    while time.time() < until:
+        got = stream.take()
+        if got is not None:
+            return got
+        time.sleep(0.002)
+    return None, None
+
+
 def fresh(stream, want=1, timeout=1.0, settled=True):
     """收影格。settled=True 表示只要「確定反映最新位置」的那些。
 
@@ -245,6 +279,8 @@ def main():
     focal_mm = float((st.get("camera_status") or {}).get("lens_focal_mm") or 45.0)
 
     # 這顆鏡頭學過了嗎？沒有的話還是能跑，但要講清楚它在用別顆鏡頭的常數。
+    bias = defocus.BiasTracker()
+    ahead = predict.Predictor()
     prof = lens.load(st)
     if prof is None:
         print(f"⚠️  沒有這顆鏡頭（{focal_mm:.0f}mm，行程 {lo}–{hi}）的資料，"
@@ -262,6 +298,7 @@ def main():
     last_check = time.time()
     smoothed_px = None
     lost_since, last_report = None, 0.0
+    last_face, last_width_t = None, time.time()
     last = time.time()
     t0 = time.time()
     print(f"行程 {lo}–{hi}   起點 {base:.0f}   鏡頭 {focal_mm:.0f}mm"
@@ -269,10 +306,10 @@ def main():
 
     try:
         while time.time() - t0 < args.seconds:
-            frames = fresh(stream, settled=False, timeout=0.5)
-            if not frames:
+            meta, jpeg = fresh_with_meta(stream, timeout=0.5)
+            if jpeg is None:
                 continue
-            jpeg = frames[-1]
+            now_frame = time.time()
             boxes, size = detect.faces(jpeg)
             if not boxes:
                 # 臉不見了。先看看人還在不在 —— 轉身跟走掉是兩回事。
@@ -307,12 +344,33 @@ def main():
                 print(f"{time.time()-t0:6.1f}  主體回來了（離開 "
                       f"{time.time()-lost_since:.1f}s），沿用原本的校正")
                 lost_since = None
-            face = max(boxes, key=lambda b: b["w"])
+            # 挑「跟上一幀最像的那張臉」，不是最大的那張。兩個人同框時，
+            # 取最大會在他們之間來回跳，而每次跳都是一次看得得見的拉焦。
+            if last_face is None:
+                face = max(boxes, key=lambda b: b["w"])
+            else:
+                def closeness(b):
+                    dx = b["cx"] - last_face["cx"]
+                    dy = (b["y"] + b["h"] / 2) - (last_face["y"] + last_face["h"] / 2)
+                    dw = abs(b["w"] - last_face["w"]) / max(last_face["w"], 1e-6)
+                    return (dx * dx + dy * dy) ** 0.5 / max(last_face["w"], 1e-6) + dw
+                face = min(boxes, key=closeness)
+            last_face = face
             frame_w = size[0]
 
             # 轉太多的那幾幀不拿來估距離。臉還在、對焦點還跟著，只是不更新
             # 距離 —— 人轉個頭不代表他移動了。
             usable = detect.trusted_width(face)
+            # 物理上不可能的變化 = 偵測跳到別的東西上。丟掉這一幀的寬度，
+            # 但畫面照收 —— 不然人真的快速接近時會被誤判成錯誤。
+            if usable is not None and smoothed_px is not None:
+                dt = max(now_frame - last_width_t, 1e-3)
+                if abs(usable - smoothed_px) / dt > MAX_WIDTH_RATE:
+                    if time.time() - last_report > 1.0:
+                        last_report = time.time()
+                        print(f"{time.time()-t0:6.1f}  臉寬 {smoothed_px:.0f}→"
+                              f"{usable:.0f}px 一幀之內，物理上不可能 —— 丟掉這一幀")
+                    continue
             if usable is None:
                 # 轉太多，這一幀不更新距離。要說出來 —— 靜默跳過的話，
                 # 使用者看到的是程式沒有反應，跟當掉分不出來。
@@ -327,15 +385,25 @@ def main():
             smoothed_px = (usable if smoothed_px is None else
                            WIDTH_SMOOTHING * smoothed_px
                            + (1 - WIDTH_SMOOTHING) * usable)
+            last_width_t = now_frame
 
             # 距離只拿來顯示 —— 用相機回報的焦距，不是寫死的 45mm
             d = face_m * (focal_mm / 1000.0) * frame_w / (
                 SENSOR_W_M * max(smoothed_px, 1e-6))
             if prof:
-                want = lens.position_for_width(
+                geom = lens.position_for_width(
                     smoothed_px, prof["p"], prof["q"], prof["inf_pos"], lo, hi)
-                if want is None:
+                if geom is None:
                     continue
+                # 散景把幾何的系統性偏差修掉。幾何有號但粗（155 單位），
+                # 散景準（10 單位）但沒有正負號 —— 合起來才夠用，而 f/1.4
+                # 的景深只有 ±100，光靠幾何是不夠的。
+                shot_at = meta.get("pos")
+                if shot_at is not None:
+                    bias.add(time.time(), float(shot_at) - geom,
+                             defocus.blurness(jpeg, face))
+                want = float(np.clip(
+                    ahead.predict(now_frame, geom + bias.bias()), lo, hi))
             else:
                 want = float(np.clip(
                     position_for(distance_from_face(smoothed_px, frame_w, face_m)),
@@ -343,6 +411,10 @@ def main():
 
             now = time.time()
             last = now
+            fit = bias.update(now) if prof else None
+            if fit:
+                print(f"        散景修正：誤差散布 {fit['spread']:.0f} 單位／"
+                      f"{fit['n']} 幀 → 幾何偏差 {fit['bias']:+.0f}")
             delta = want - base
             # 只交代目標，斜坡由運動執行緒以 60/s 推 —— 決策 30/s、驅動
             # 60/s，兩者不必同步。
@@ -377,6 +449,8 @@ def main():
             tx, ty = target_point(frame_w, size[1], face, eyes)
             print(f"{now-t0:6.1f}  臉寬 {smoothed_px:5.1f}px  {d*100:6.1f}cm  "
                   f"目標 {want:7.0f}  現在 {base:7.0f}  差 {delta:+6.0f}  "
+                  f"偏差 {bias.bias():+5.0f}  "
+                  f"速度 {ahead.velocity:+6.0f}/s 預補 {ahead.lead:+5.0f}  "
                   f"對焦點 ({tx:.0f},{ty:.0f}) {'眼' if eyes else '臉'}")
     except KeyboardInterrupt:
         pass
