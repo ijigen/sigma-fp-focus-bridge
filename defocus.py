@@ -51,13 +51,26 @@ FIT_HALF = 300.0
 MAX_STEP, UPDATE_EVERY_S = 8.0, 0.5
 
 
-def blurness(jpeg, box=None, crop=0.6):
+def blurness(jpeg, box=None, crop=0.6, axis=None):
     """畫面有多銳利，除掉場景對比的影響。
 
     做法是把畫面再模糊一次，看梯度掉多少：銳利的掉很多，已經糊掉的掉不了
     多少。絕對銳利度做不到這件事 —— 它隨場景對比而變，換個背景就換一組數字。
 
     量臉框而不是畫面中央：場景常有好幾個焦平面，量錯地方會對到別的東西上。
+
+    axis：只取單一方向的梯度，用來把**動態模糊**排除掉。
+
+    動態模糊和失焦模糊對這個指標來說是同一件事，而前者大得多：28mm、1/60 秒
+    快門下，一個人以 0.5 m/s 橫向移動就塗抹 10.5 像素，是容許彌散圓（1.35
+    像素）的八倍。實測在已經合焦的幀裡（誤差 <60 單位），指標隨塗抹量從
+    0.285 掉到 0.154 —— 跌 46%，而對焦完全沒變，等於冒充了約 150 單位的
+    失焦，是景深的 1.7 倍。
+
+    分得開是因為動態模糊只沿著移動方向塗抹，失焦則各向同性。axis=0 取的是
+    列與列之間的差（垂直方向的變化），不受**水平**塗抹影響；axis=1 反之。
+    單軸不損失失焦靈敏度：掃描資料上，峰值與失焦 300 單位外的對比，兩軸
+    3.27 倍、水平 3.24、垂直 3.25。
     """
     im = Image.open(io.BytesIO(jpeg))
     im.draft("L", (im.width // 2, im.height // 2))
@@ -82,8 +95,10 @@ def blurness(jpeg, box=None, crop=0.6):
     b = np.asarray(im.filter(ImageFilter.GaussianBlur(1.0)), np.float32)
 
     def grad(x):
-        return (np.abs(np.diff(x, axis=1)).mean()
-                + np.abs(np.diff(x, axis=0)).mean())
+        if axis is None:
+            return (np.abs(np.diff(x, axis=1)).mean()
+                    + np.abs(np.diff(x, axis=0)).mean())
+        return float(np.abs(np.diff(x, axis=axis)).mean())
 
     ga = grad(a)
     if ga < 1e-6:

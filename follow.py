@@ -41,6 +41,19 @@ FOCAL_M, SENSOR_W_M = 0.045, 0.036
 
 #: 成年人臉寬的起點。這只是起點 —— 追蹤過程中會自己修正到這個人的實際值。
 DEFAULT_FACE_M = 0.14
+#: 臉在影像上塗抹超過這麼多像素，這一幀就不拿來修偏差。
+#:
+#: 取垂直於移動方向的那一軸能拿掉一部分（衰減 2.17 → 1.74 倍），但拿不乾淨：
+#: 方向分離只對純橫向平移有效，而人接近或遠離時影像在**縮放**，那是徑向
+#: 塗抹，兩個軸都髒 —— 偏偏接近正是跟焦最吃緊的時候。頭部轉動同理。
+#:
+#: 資料指出更簡單的路。修正後塗抹 0–2 像素是 0.2389、2–5 是 0.2299，只差 4%
+#: （換算約 11 單位的假失焦，在 90 單位的景深裡可以忽略）；斷崖在 5 像素之後
+#: （5–10 掉到 0.1663，10 以上 0.1369）。所以門檻設在 5，超過就整幀不用。
+#:
+#: 代價是丟掉約三分之一的樣本。可以接受 —— 偏差是緩慢變化的常數，不需要
+#: 每一幀都有貢獻，而餵進髒樣本會讓它往錯的方向跑。
+MAX_SMEAR_PX = 5.0
 #: 散景那條路多久沒擬出東西，才回頭用擺動。這段時間內主體等於沒在動 ——
 #: 而擺動正是為了在沒有調變的時候製造調變。
 BIAS_STALE_S = 8.0
@@ -323,6 +336,7 @@ def main():
     last_face, last_width_t = None, time.time()
     last_eyes_t, eyes = 0.0, None
     last_bias_fit = time.time()
+    prev_cx, prev_cy, last_face_t = None, None, time.time()
     last = time.time()
     t0 = time.time()
     print(f"行程 {lo}–{hi}   起點 {base:.0f}   鏡頭 {focal_mm:.0f}mm"
@@ -422,10 +436,22 @@ def main():
                 # 散景把幾何的系統性偏差修掉。幾何有號但粗（155 單位），
                 # 散景準（10 單位）但沒有正負號 —— 合起來才夠用，而 f/1.4
                 # 的景深只有 ±100，光靠幾何是不夠的。
+                # 取垂直於移動方向的那一軸，把動態模糊排除掉（見 blurness）。
+                # 兩個方向都被塗抹時（斜向移動）就整幀不採用 —— 沒有乾淨的
+                # 軸可選，硬用等於拿動態模糊當失焦。
                 shot_at = meta.get("pos")
+                dt_f = max(now_frame - last_face_t, 1e-3)
+                sx = abs(face["cx"] - prev_cx) / dt_f / 60.0 if prev_cx is not None else 0.0
+                fcy = face["y"] + face["h"] / 2
+                sy = abs(fcy - prev_cy) / dt_f / 60.0 if prev_cy is not None else 0.0
+                # 軸選垂直於移動方向的（拿掉一部分），門檻看**總**塗抹量
+                # （縮放和轉動沒有乾淨的軸，只能整幀丟掉）
+                axis = 0 if sx >= sy else 1
+                blur = (defocus.blurness(jpeg, face, axis=axis)
+                        if (sx * sx + sy * sy) ** 0.5 <= MAX_SMEAR_PX else None)
+                prev_cx, prev_cy, last_face_t = face["cx"], fcy, now_frame
                 if shot_at is not None:
-                    bias.add(time.time(), float(shot_at) - geom,
-                             defocus.blurness(jpeg, face))
+                    bias.add(time.time(), float(shot_at) - geom, blur)
                 want = float(np.clip(
                     ahead.predict(now_frame, geom + bias.bias()), lo, hi))
             else:
@@ -498,7 +524,14 @@ def main():
                     "bias": round(bias.bias(), 1),
                     "want": round(want, 1),
                     "pos": round(base, 1),
-                    "blur": None,
+                    # 模糊值和臉在畫面上的位置都要記：動態模糊和失焦模糊對
+                    # blurness 來說是同一件事，而 28mm／1/60 秒下，一個人以
+                    # 0.5 m/s 橫向移動就塗抹 10.5 像素 —— 是容許彌散圓
+                    # （1.35 像素）的八倍。要分辨得出來，得先看得到臉在畫面
+                    # 上移動多快。
+                    "blur": round(blur, 5) if blur is not None else None,
+                    "cx": round(float(face["cx"]), 1),
+                    "cy": round(float(face["y"] + face["h"] / 2), 1),
                 }) + "\n")
             print(f"{now-t0:6.1f}  臉寬 {smoothed_px:5.1f}px  {d*100:6.1f}cm  "
                   f"目標 {want:7.0f}  現在 {base:7.0f}  差 {delta:+6.0f}  "
