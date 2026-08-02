@@ -405,6 +405,45 @@ and 1.28 — because high frequency is the thing being measured.
 
 ---
 
+## Detection: better than the plan needed
+
+macOS's Vision framework, in-process, 12 ms a frame for faces and 10 ms for
+bodies. Faces, eyes and human rectangles all available.
+
+**Defocus barely matters.** A face at 1 m stays detectable from focus position
+5974 (infinity — extreme defocus) through 9157, 14 of 22 samples across the
+whole travel. Confidence sags at the ends (0.64–0.73) and peaks near focus
+(0.83), so confidence is itself a weak focus signal.
+
+An earlier frame where detection failed was a profile view, half out of frame
+and badly blurred — the blur was not what did it.
+
+Eyes need more: 6708 to 8177, about half the range faces manage. Which gives a
+natural hierarchy — find the face far out, switch to the eye once roughly there.
+
+**Face width does not change with defocus** (274–303 px across everything), so
+the distance estimate survives blur:
+
+| Measured at | Face px | Estimated position | Error against 7443 |
+|---|---|---|---|
+| 5974 | 294 | 7614 | +171 |
+| 6953 | 276 | 7525 | +82 |
+| 7443 | 284 | 7565 | +122 |
+| 8422 | 268 | 7485 | +42 |
+| 9157 | 303 | 7658 | +215 |
+
+Every estimate lands inside the ±350 unit envelope where the invisible wobble
+works. **So the scan is not needed at all when there is a face**: detect,
+compute, move once, refine.
+
+The +120 unit bias is not noise. It is the assumed face width — 14 cm against a
+real one nearer 15.2. Which means it calibrates itself: the first time contrast
+finds focus on a person, the face width in pixels and the position together
+solve for that person's actual face width, and geometry is unbiased from then
+on. The per-subject calibration needs no one to measure anything.
+
+---
+
 ## Not yet measured
 
 - Low-contrast subjects have a shallower slope, so the required move grows.
