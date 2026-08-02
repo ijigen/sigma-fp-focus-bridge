@@ -23,10 +23,16 @@ import numpy as np
 from PIL import Image
 
 import detect
+import lens
 from client import FrameStream, Motion, request, set_position
 from track import fast_scan
 
-#: 位置 → 距離。三個實測點擬合，見 FINDINGS.md
+#: 位置 → 距離。三個實測點擬合，見 FINDINGS.md。
+#:
+#: ⚠️ **這組數字綁在當時那顆鏡頭上。** 換一顆之後連對焦行程都不一樣
+#: （45mm 是 5974–11116，28mm 是 3168–14296），沿用的預測平均偏掉 7.7 個
+#: 景深，五站沒有一站落在景深內。所以只有在 lens.py 還沒學到這顆鏡頭時
+#: 才會走到這裡，而且會講出來。
 DIOPT_K, DIOPT_A, INF_POS = 5.447167e-04, 5.352094e-08, 5974
 FOCAL_M, SENSOR_W_M = 0.045, 0.036
 
@@ -107,7 +113,8 @@ def wobble_units(position, f_number):
     return 200
 
 
-def check_and_correct(stream, motion, base, face_m, f_number, lo, hi):
+def check_and_correct(stream, motion, base, face_m, f_number, lo, hi,
+                      prof=None, focal_mm=45.0, frame_w=1620):
     """隱形檢查：現在是不是在峰值上？偏了就修常數，不是修位置。
 
     用 A→B→B→A 的順序，線性漂移自己抵消，而同位置的那一對給出「在比較
@@ -116,7 +123,8 @@ def check_and_correct(stream, motion, base, face_m, f_number, lo, hi):
 
     回傳修正後的 face_m，判斷不出來就原樣回傳。
     """
-    amp = wobble_units(base, f_number)
+    amp = (wobble_units_learned(base, prof, f_number, focal_mm, frame_w, face_m)
+           if prof else wobble_units(base, f_number))
     vals = []
     # 用 jump 而不是 go —— 擺動要立刻到位才量得準，走斜坡的話量到的是
     # 移動途中的模糊。而且不能直接呼叫 set_position，那會跟運動執行緒
@@ -149,6 +157,19 @@ def check_and_correct(stream, motion, base, face_m, f_number, lo, hi):
     #  = 我們把距離估大了 = 臉寬的假設值太大。反之亦然。
     rel = float(np.clip(diff / max(scale, 1e-9) * 40.0, -0.3, 0.3))
     return face_m * (1.0 - CHECK_GAIN * rel), rel, amp
+
+
+def wobble_units_learned(base, prof, f_number, focal_mm, frame_w, face_m):
+    """學到的模型下，擺多少單位等於景深的 WOBBLE_DOF_FRACTION。
+
+    景深本來要絕對距離才算得出來，而學鏡頭那條路刻意不量距離。繞法是把
+    容許誤差寫在「臉寬像素」這個空間裡 —— 那裡的尺度剛好消掉（見
+    lens.tolerance_px）。再除以「一個位置單位改變多少臉寬」，就回到位置單位。
+    """
+    x = max(1.0, base - prof["inf_pos"])
+    grad = prof["p"] + 2 * prof["q"] * x
+    half = lens.tolerance_px(face_m, frame_w, f_number, focal_mm) / max(grad, 1e-9)
+    return max(2.0, round(half * 2 * WOBBLE_DOF_FRACTION))
 
 
 def sharpness(jpeg, box=None):
@@ -221,6 +242,15 @@ def main():
         return 1
     lo, hi = st.get("focus_range") or (5974, 11116)
     base = float(st.get("focus_position") or (lo + hi) / 2)
+    focal_mm = float((st.get("camera_status") or {}).get("lens_focal_mm") or 45.0)
+
+    # 這顆鏡頭學過了嗎？沒有的話還是能跑，但要講清楚它在用別顆鏡頭的常數。
+    prof = lens.load(st)
+    if prof is None:
+        print(f"⚠️  沒有這顆鏡頭（{focal_mm:.0f}mm，行程 {lo}–{hi}）的資料，"
+              f"改用舊鏡頭的常數。")
+        print("   實測那樣平均偏掉 7.7 個景深。先跑 lens_fit.py 學一次，"
+              "一次就夠，之後自動沿用。")
 
     stream = FrameStream()
     motion = Motion(base, rate_hz=60.0, max_slew=MAX_SLEW)
@@ -234,7 +264,8 @@ def main():
     lost_since, last_report = None, 0.0
     last = time.time()
     t0 = time.time()
-    print(f"行程 {lo}–{hi}   起點 {base:.0f}")
+    print(f"行程 {lo}–{hi}   起點 {base:.0f}   鏡頭 {focal_mm:.0f}mm"
+          + (f"   已學（p={prof['p']:.4g}, q={prof['q']:.3g}）" if prof else ""))
 
     try:
         while time.time() - t0 < args.seconds:
@@ -297,8 +328,18 @@ def main():
                            WIDTH_SMOOTHING * smoothed_px
                            + (1 - WIDTH_SMOOTHING) * usable)
 
-            d = distance_from_face(smoothed_px, frame_w, face_m)
-            want = float(np.clip(position_for(d), lo, hi))
+            # 距離只拿來顯示 —— 用相機回報的焦距，不是寫死的 45mm
+            d = face_m * (focal_mm / 1000.0) * frame_w / (
+                SENSOR_W_M * max(smoothed_px, 1e-6))
+            if prof:
+                want = lens.position_for_width(
+                    smoothed_px, prof["p"], prof["q"], prof["inf_pos"], lo, hi)
+                if want is None:
+                    continue
+            else:
+                want = float(np.clip(
+                    position_for(distance_from_face(smoothed_px, frame_w, face_m)),
+                    lo, hi))
 
             now = time.time()
             last = now
@@ -313,7 +354,13 @@ def main():
             if time.time() - last_check > CHECK_EVERY_S and abs(delta) < DEADBAND * 3:
                 last_check = time.time()
                 new_m, rel, amp = check_and_correct(
-                    stream, motion, base, face_m, f_number, lo, hi)
+                    stream, motion, base, face_m, f_number, lo, hi,
+                    prof, focal_mm, frame_w)
+                # 學過的鏡頭：修的是曲線的尺度，不是「臉寬」那個假設 ——
+                # 尺度同時吸收臉的實際大小與焦距，兩者在數學上是同一個乘數。
+                if prof and rel:
+                    k = 1.0 - CHECK_GAIN * rel
+                    prof = dict(prof, p=prof["p"] * k, q=prof["q"] * k)
                 if rel is None:
                     print(f"        隱形檢查：判斷不出來（影格或偵測不足）")
                 elif rel == 0.0:
