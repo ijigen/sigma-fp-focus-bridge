@@ -97,13 +97,20 @@ MOTION_HZ = 30.0
 MAX_SLEW = 5000.0
 #: 小於這個距離就不動 —— 每次微幅修正都是一次 PTP 交易和一次馬達動作。
 DEADBAND = 12.0
-#: 臉寬每秒最多變多少像素。超過就是偵測錯了，不是人在動。
+#: 臉寬每秒最多變幾倍。超過就是偵測錯了，不是人在動。
 #:
-#: 物理上限：臉寬的變化率 = 臉寬 × 速度 / 距離。一個人以 2 m/s 在 1 m 處移動、
-#: 臉寬 300px，就是 600 px/秒。實測抓到 134→290px 出現在同一幀之內，換算
-#: 4700 px/秒 —— 那是偵測框跳到別的東西上，而它會變成目標位置 1651 單位的
-#: 跳動，遠超過景深。
-MAX_WIDTH_RATE = 900.0
+#: 這裡要的是**相對**變化率，不是絕對像素數。臉寬的變化率 = 臉寬 × 速度 /
+#: 距離，除以臉寬之後剩下速度/距離 —— 跟臉在畫面上多大無關。
+#:
+#: 原本用絕對值 900 px/秒，那換算成相對率會隨臉變大而越來越嚴：臉寬 300px
+#: 時允許每秒 3 倍，600px 時只剩 1.5 倍。於是人靠近到 0.67 m 以內、以 1 m/s
+#: 移動就被擋掉 —— **合法的接近被判成偵測錯誤，連續丟幀，焦點就凍在那裡**。
+#: 使用者回報的「臉太靠近就卡在某個地方，明明相機可以拍更近」就是這個。
+#:
+#: 6 倍/秒 允許 1 m/s 靠近到 0.17 m（比鏡頭的最近對焦距離還近）。真正的偵測
+#: 跳動分得很開：實測 134→290px 出現在同一幀，換算每秒 35 倍，而正常移動的
+#: 90 分位只有 1.3–2.1 倍。
+MAX_WIDTH_RATE_REL = 6.0
 
 #: 臉寬的低通 —— 現在關掉。
 #:
@@ -362,6 +369,10 @@ def main():
             if not boxes:
                 # 臉不見了。先看看人還在不在 —— 轉身跟走掉是兩回事。
                 bodies, _ = detect.humans(jpeg)
+                if logf:
+                    logf.write(json.dumps({
+                        "t": round(time.time() - t0, 4), "skip": "no_face",
+                        "body": bool(bodies)}) + "\n")
                 if lost_since is None:
                     lost_since = time.time()
                 gone = time.time() - lost_since
@@ -413,7 +424,15 @@ def main():
             # 但畫面照收 —— 不然人真的快速接近時會被誤判成錯誤。
             if usable is not None and smoothed_px is not None:
                 dt = max(now_frame - last_width_t, 1e-3)
-                if abs(usable - smoothed_px) / dt > MAX_WIDTH_RATE:
+                if abs(usable - smoothed_px) / dt / max(smoothed_px, 1e-6) \
+                        > MAX_WIDTH_RATE_REL:
+                    if logf:
+                        logf.write(json.dumps({
+                            "t": round(now_frame - t0, 4), "skip": "width_rate",
+                            "width_raw": round(usable, 2),
+                            "prev": round(smoothed_px, 2),
+                            "rel": round(abs(usable - smoothed_px) / dt
+                                         / max(smoothed_px, 1e-6), 2)}) + "\n")
                     if time.time() - last_report > 1.0:
                         last_report = time.time()
                         print(f"{time.time()-t0:6.1f}  臉寬 {smoothed_px:.0f}→"

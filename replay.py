@@ -39,6 +39,8 @@ def load(path):
         if not line:
             continue
         d = json.loads(line)
+        if d.get("skip"):          # 被擋掉的幀只記錄，不進控制器
+            continue
         out.append((d["t"], d["width_raw"]))
     if not out:
         raise SystemExit(f"{path} 裡沒有資料")
