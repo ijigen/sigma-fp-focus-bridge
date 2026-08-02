@@ -15,6 +15,7 @@
     .venv/bin/python focus_ai/follow.py --face-cm 15.2   # 已知臉寬就跳過校正
 """
 import argparse
+import json
 import io
 import sys
 import time
@@ -40,6 +41,9 @@ FOCAL_M, SENSOR_W_M = 0.045, 0.036
 
 #: 成年人臉寬的起點。這只是起點 —— 追蹤過程中會自己修正到這個人的實際值。
 DEFAULT_FACE_M = 0.14
+#: 散景那條路多久沒擬出東西，才回頭用擺動。這段時間內主體等於沒在動 ——
+#: 而擺動正是為了在沒有調變的時候製造調變。
+BIAS_STALE_S = 8.0
 #: 每隔多久做一次隱形檢查。
 #:
 #: 沒有校正階段。要求使用者站著不動讓系統校正，在拍片現場是不可能的，
@@ -54,8 +58,12 @@ CHECK_GAIN = 0.25
 WOBBLE_DOF_FRACTION = 0.10
 FOCAL_M_LENS, COC_M = 0.045, 0.030e-3
 
-#: 相機管線延遲，影格要這麼久才反映新位置
-PIPELINE_MS = 195
+#: 相機管線延遲，影格要這麼久才反映新位置。
+#:
+#: 實測 135 ms（大步跳一次對焦，看模糊指標第幾張開始變；n=5，範圍 74–270，
+#: 散布來自影格 33 ms 的量化）。原本寫 195 是保守估計 —— 而它同時被拿去當
+#: 預測的前瞻量，於是外推過頭。
+PIPELINE_MS = 135
 #: 位置變化的速率上限（單位／秒）。拉焦要看起來是人拉的，不是硬體限制 ——
 #: 實測馬達跑得到 19000–21500 單位/秒。
 #:
@@ -79,6 +87,8 @@ MAX_WIDTH_RATE = 900.0
 #: 東西反過來變成最大的誤差來源。現在平滑主要交給 predict.py 的線性擬合，
 #: 那個同時做到平滑和消滯後，指數平滑只能二選一。
 WIDTH_SMOOTHING = 0.35
+#: 眼睛多久偵測一次。它只影響顯示用的對焦點，不影響對焦位置。
+EYES_EVERY_S = 0.33
 #: 臉不見之後，要等多久才放棄並改對場景。
 #:
 #: 拍片時人轉個身、低頭、走出畫面一下再回來是常態，而那段時間裡焦點
@@ -266,6 +276,7 @@ def target_point(frame_w, frame_h, face, eyes):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=60.0)
+    ap.add_argument("--log", help="把每一幀寫成 JSONL，給 replay.py 重跑用")
     ap.add_argument("--face-cm", type=float, default=None,
                     help="已知臉寬（公分），給了就跳過校正")
     args = ap.parse_args()
@@ -288,6 +299,11 @@ def main():
         print("   實測那樣平均偏掉 7.7 個景深。先跑 lens_fit.py 學一次，"
               "一次就夠，之後自動沿用。")
 
+    # 給 replay.py 用的記錄。不要去刮印出來的文字 —— 那裡的時間戳只有 0.1 秒
+    # 解析度，重放時把樣本擠成每 0.1 秒一筆，預測器的視窗因此裝不滿而整個
+    # 失效，量出來的「前瞻無用」是假的。這是同一個原因造成的第三個假結論。
+    logf = open(args.log, "w") if args.log else None
+
     stream = FrameStream()
     motion = Motion(base, rate_hz=60.0, max_slew=MAX_SLEW)
     time.sleep(1.2)
@@ -299,6 +315,8 @@ def main():
     smoothed_px = None
     lost_since, last_report = None, 0.0
     last_face, last_width_t = None, time.time()
+    last_eyes_t, eyes = 0.0, None
+    last_bias_fit = time.time()
     last = time.time()
     t0 = time.time()
     print(f"行程 {lo}–{hi}   起點 {base:.0f}   鏡頭 {focal_mm:.0f}mm"
@@ -422,8 +440,19 @@ def main():
                 motion.go(want)
             base = motion.current
 
-            # 隱形檢查。追蹤照常進行，這只是順便問一句「常數對嗎」。
-            if time.time() - last_check > CHECK_EVERY_S and abs(delta) < DEADBAND * 3:
+            # 隱形檢查。它會跳四個相位、每相位等影格，期間跟焦完全凍結 ——
+            # 實測 90 秒的素材裡，27 次檢查加上其他停頓吃掉 72% 的時間，而
+            # 迴圈本身的間隔中位數只有 34 ms。
+            #
+            # 散景偏差追蹤器做的是同一件事（修正尺度），而且是從主體自己的
+            # 移動免費取得，不需要凍結。所以只有在它擬不出來的時候才擺動 ——
+            # 那正是「主體靜止、什麼調變都沒有」的情況，也正是這個檢查當初
+            # 存在的理由。
+            if fit:
+                last_bias_fit = now
+            need_check = now - last_bias_fit > BIAS_STALE_S
+            if (need_check and time.time() - last_check > CHECK_EVERY_S
+                    and abs(delta) < DEADBAND * 3):
                 last_check = time.time()
                 new_m, rel, amp = check_and_correct(
                     stream, motion, base, face_m, f_number, lo, hi,
@@ -444,9 +473,27 @@ def main():
                 face_m = new_m
                 last = time.time()
 
-            eyes_out, _ = detect.eyes(jpeg)
-            eyes = eyes_out[0]["eyes"] if eyes_out else None
+            # 眼睛偵測要 11.7 ms，佔決策迴圈 CPU 的 35%，而它只影響「對焦點
+            # 畫在哪」這個顯示值 —— 對焦位置完全不用它。降到 3/秒。
+            if now - last_eyes_t > EYES_EVERY_S:
+                last_eyes_t = now
+                eyes_out, _ = detect.eyes(jpeg)
+                eyes = eyes_out[0]["eyes"] if eyes_out else None
             tx, ty = target_point(frame_w, size[1], face, eyes)
+            if logf:
+                logf.write(json.dumps({
+                    "t": round(now - t0, 4),
+                    "shot_pos": meta.get("pos"),
+                    "shot_age_ms": meta.get("pos_age_ms"),
+                    "width_raw": round(usable, 2),
+                    "width": round(smoothed_px, 2),
+                    "yaw": round(float(face.get("yaw") or 0.0), 4),
+                    "geom": round(geom, 1) if prof else None,
+                    "bias": round(bias.bias(), 1),
+                    "want": round(want, 1),
+                    "pos": round(base, 1),
+                    "blur": None,
+                }) + "\n")
             print(f"{now-t0:6.1f}  臉寬 {smoothed_px:5.1f}px  {d*100:6.1f}cm  "
                   f"目標 {want:7.0f}  現在 {base:7.0f}  差 {delta:+6.0f}  "
                   f"偏差 {bias.bias():+5.0f}  "
@@ -455,6 +502,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if logf:
+            logf.close()
         motion.close()
         stream.close()
     return 0
