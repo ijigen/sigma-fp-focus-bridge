@@ -309,7 +309,35 @@ Once settled it holds, and only re-acquires when the sharpness drops more than
 
 ## Two things that cannot be improved
 
-**Live view produces 30 distinct frames a second.** ~~24.5~~ — that earlier
+### What actually sets the live view rate
+
+```
+live view fps = min( 1 / exposure time , PTP fetch ceiling ~42.8/s )
+```
+
+Measured at a fixed frame rate, changing only the shutter:
+
+| Shutter | Exposure allows | Distinct frames | Limited by |
+|---|---|---|---|
+| 1/30 | 30/s | **30.2/s** | the exposure |
+| 1/60 | 60/s | 42.4/s | our fetch rate |
+| 1/125 | 125/s | 42.6/s | our fetch rate |
+| 1/1000 | 1000/s | 42.2/s | our fetch rate |
+
+The sensor cannot produce frames faster than it is exposing them. Obvious in
+hindsight, and it explains a result that looked like something else: setting the
+recording frame rate to 59.94 lifted live view from 30 to 42.6, which looked
+like "live view follows the recording rate". It does not — the camera shortened
+the shutter to fit 59.94, and it was the shutter that had been the constraint.
+
+Practical consequence: **a 180° shutter is worth 43% more autofocus samples than
+360°.** At 30p that is 1/60 against 1/30. The cinematic default is also the fast
+one.
+
+The remaining 42.8/s ceiling is the PTP transaction itself: 511 KB a frame,
+21.9 MB/s.
+
+**Live view produces 30 distinct frames a second at 1/30s exposure.** ~~24.5~~ — that earlier
 figure was the *client*, not the camera: curl piping an MJPEG stream while
 scanning a growing buffer for JPEG markers. Reading the same frames over a
 WebSocket in-process gives 42.5 a second, of which **30 are new** and 30% are
