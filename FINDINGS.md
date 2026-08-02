@@ -312,6 +312,43 @@ window never contained three. Watching the spread of recent positions works.
 Once settled it holds, and only re-acquires when the sharpness drops more than
 4%. Not moving is a feature, not an omission.
 
+### Scanning while moving
+
+Stopping to measure costs a 195 ms pipeline delay at every position. Moving
+continuously does not: the delay becomes a fixed lag, and a fixed lag can be
+subtracted. **A frame shows the position that was commanded one pipeline delay
+before it was captured** — the client knows its own command history, so it can
+label every frame without the camera helping.
+
+That turns "find the peak" into "read it off a curve". A 2400-unit window in
+1.4 s, direction never needed, no probing at all.
+
+Convergence, same scene, from 800 and 1000 units out:
+
+| | before | with the scan |
+|---|---|---|
+| from 6600 | 7.9 s | 5.7 s |
+| from 8400 | 7.9 s | **3.0 s** |
+
+The variance is the scan's own resolution: 31–43 points across 2400 units is one
+sample per 60–80 units, so its peak estimate lands 100–150 units out and the
+fine loop still has work to do. A second, narrower scan around the first result
+is the obvious next move.
+
+Two things it got wrong first, both worth keeping:
+
+**Scanning the whole travel finds the wrong peak.** This scene has two focus
+planes 500 units apart with almost identical sharpness — a full-range scan
+returns whichever is marginally higher. Which one is wanted is not a question
+sharpness can answer; it needs subject detection. Until then, scanning a window
+around the current position encodes a better guess at intent: the nearest peak
+rather than the highest.
+
+**Smoothing with `mode="same"` loses peaks at the window edge**, because it pads
+with zeros and dilutes them. Measured: starting at 8400 put the real peak on the
+boundary and the scan picked a different one. `mode="valid"` with the index
+offset back.
+
 ---
 
 ## Two things that cannot be improved

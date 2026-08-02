@@ -50,6 +50,9 @@ WOBBLE_DOF_FRACTION = 0.10
 MAX_SLEW = 350.0
 #: 起始步長。方向一反轉就砍半，所以這個值只影響最初幾步有多快。
 STEP_START = 300.0
+#: 開場掃描的範圍與時間。窗口不是越大越好 —— 掃得越寬越容易掃到別的
+#: 焦平面，而且每個位置分到的取樣越少。
+SCAN_WINDOW, SCAN_SECONDS = 2400.0, 1.1
 #: 步長下限。小於擺動幅度就沒有意義了 —— 量不出比擺動更細的位置差。
 STEP_FLOOR_MULT = 1.0
 #: 最近這幾步的位置全部落在這麼小的範圍內，就認定在峰值上了。
@@ -177,11 +180,61 @@ def sample_after_settling(stream, want=FRAMES_PER_PHASE, timeout=1.2):
     return float(v.mean()), float(v.std(ddof=1) / np.sqrt(len(v)))
 
 
+def fast_scan(stream, lo, hi, seconds=1.6, samples=70):
+    """一邊連續移動一邊取樣，掃完整個行程建出銳利度曲線。
+
+    停下來量的話，每個位置都要付一次 195 ms 的管線延遲。一直移動的話，
+    那個延遲只是一個固定的落後 —— 而落後可以算掉：一張影格反映的位置，
+    是它拍攝時間往前推 195 ms 時的指令位置。
+
+    所以不需要先知道方向，也不需要試探：整條曲線一次拿到，峰值直接看見。
+    42 fps 掃完 5142 個單位大約 1.5 秒。
+    """
+    history = []                       # (下令時間, 位置)
+    t0 = time.time()
+    samples_out = []
+    step_dt = seconds / samples
+    next_cmd = t0
+
+    while True:
+        now = time.time()
+        frac = (now - t0) / seconds
+        if frac > 1.0 and now - t0 > seconds + PIPELINE_MS / 1000 + 0.1:
+            break
+        if now >= next_cmd and frac <= 1.0:
+            pos = lo + (hi - lo) * frac
+            set_position(pos)
+            history.append((now, pos))
+            next_cmd = now + step_dt
+
+        got = stream.take()
+        if got is None:
+            time.sleep(0.001)
+            continue
+        meta, jpeg = got
+        # 這張影像反映的是「拍攝時間往前推一個管線延遲」時的位置
+        shown_at = meta["t"] - PIPELINE_MS / 1000
+        pos = None
+        for t, p in history:
+            if t <= shown_at:
+                pos = p
+            else:
+                break
+        if pos is None:
+            continue
+        m = measure(jpeg)
+        if m:
+            samples_out.append((pos, m[0]))
+    return samples_out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true",
                     help="量測並顯示，但不移動對焦")
     ap.add_argument("--seconds", type=float, default=60.0)
+    ap.add_argument("--no-scan", action="store_true",
+                    help="跳過開場的全行程掃描，直接用逐步搜尋")
     args = ap.parse_args()
 
     global LO, HI
@@ -202,11 +255,57 @@ def main():
 
     stream = FrameStream()
     time.sleep(1.0)
+
+    if not args.no_scan and not args.dry_run:
+        # 只掃目前位置附近的窗口，不掃全行程。
+        #
+        # 全行程掃出來的是**全域**最高峰，而場景常常有好幾個焦平面（實測
+        # 這個場景有兩個高度幾乎一樣的峰，相距 500 單位）。挑哪一個不是
+        # 銳利度能回答的問題 —— 那要靠主體偵測。在那之前，「離現在最近的
+        # 峰」比「最高的峰」更接近使用者的意圖。
+        t_scan = time.time()
+        half = SCAN_WINDOW / 2
+        pts = fast_scan(stream, max(LO, base - half), min(HI, base + half),
+                        seconds=SCAN_SECONDS)
+        if len(pts) >= 10:
+            pos_arr = np.array([p for p, _ in pts])
+            val_arr = np.array([v for _, v in pts])
+            order = np.argsort(pos_arr)
+            pos_arr, val_arr = pos_arr[order], val_arr[order]
+            # 平滑之後再取峰值：單張影格的雜訊會製造假峰。
+            # 用 'valid' 並把索引補回去 —— 'same' 會在兩端用零填補，讓邊緣
+            # 的值被稀釋，於是落在窗口邊緣的峰會被漏掉。實測就漏過一次：
+            # 從 8400 出發時真正的峰在窗口邊上，掃描挑了錯的位置。
+            k = min(5, max(1, len(val_arr) // 4))
+            smooth = np.convolve(val_arr, np.ones(k) / k, mode="valid")
+            peak_i = int(np.argmax(smooth)) + k // 2
+            best = float(pos_arr[peak_i])
+
+            # 掃描已經把整條曲線給我們了 —— 峰值附近三點擬合拋物線，直接
+            # 落在頂點上，不必再一格格走過去。少了這一步，微調階段要 4.5 秒。
+            if 0 < peak_i < len(pos_arr) - 1:
+                vertex = parabolic_vertex([
+                    (pos_arr[peak_i - 1], val_arr[peak_i - 1]),
+                    (pos_arr[peak_i], val_arr[peak_i]),
+                    (pos_arr[peak_i + 1], val_arr[peak_i + 1])])
+                if vertex is not None and pos_arr[peak_i - 1] < vertex < pos_arr[peak_i + 1]:
+                    best = float(vertex)
+            base = float(np.clip(best, LO, HI))
+            set_position(base)
+            print(f"  全行程掃描 {len(pts)} 點 / {time.time()-t_scan:.1f}s"
+                  f"  →  峰值 {base:.0f} ({distance_m(base)*100:.0f}cm)")
+            step_start_override = 25.0
+        else:
+            print(f"  掃描只拿到 {len(pts)} 點，改用逐步搜尋")
+            step_start_override = None
+    else:
+        step_start_override = None
     t0 = time.time()
     last_move = time.time()
 
     try:
-        prev_value, direction, step_size = None, +1, STEP_START
+        prev_value, direction = None, +1
+        step_size = step_start_override or STEP_START
         history = []
         recent, holding, hold_ref = [], False, None
         while time.time() - t0 < args.seconds:
