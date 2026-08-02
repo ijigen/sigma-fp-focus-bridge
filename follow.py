@@ -77,6 +77,16 @@ FOCAL_M_LENS, COC_M = 0.045, 0.030e-3
 #: 散布來自影格 33 ms 的量化）。原本寫 195 是保守估計 —— 而它同時被拿去當
 #: 預測的前瞻量，於是外推過頭。
 PIPELINE_MS = 135
+#: 每秒送幾次位置。每一筆都是一筆 PTP 交易，跟 live view 搶同一條 USB 通道，
+#: 而對焦是最高優先權、影格是最低 —— 實測 60/秒時，bridge 偶爾整整 240 ms
+#: 抓不到影格（沒在對焦時最大只有 39 ms）。
+#:
+#: 那個停頓就是使用者看到的「live 好 lag」：MJPEG 不丟影格，每次停頓之後
+#: 積壓的影格照順序播完，延遲永久留下來，而且每停一次加一次。
+#:
+#: 離線重放：30/秒 和 60/秒 幾乎一模一樣（兩段素材 RMS 124 對 122、
+#: 211 對 212）。送慢一半不花代價，那就別佔著通道。
+MOTION_HZ = 30.0
 #: 位置變化的速率上限（單位／秒）。拉焦要看起來是人拉的，不是硬體限制 ——
 #: 實測馬達跑得到 19000–21500 單位/秒。離線重放：400 → 2500 大幅改善，
 #: 5000 之後飽和。
@@ -324,7 +334,7 @@ def main():
     logf = open(args.log, "w") if args.log else None
 
     stream = FrameStream()
-    motion = Motion(base, rate_hz=60.0, max_slew=MAX_SLEW)
+    motion = Motion(base, rate_hz=MOTION_HZ, max_slew=MAX_SLEW)
     time.sleep(1.2)
 
     settings = request("GET", "/api/settings").get("settings", {})
