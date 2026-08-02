@@ -264,6 +264,68 @@ of which it knows. Ten percent of the depth of field cannot be seen.
 
 ---
 
+## The controller, and what it cost to get right
+
+Working: from 800 units out it reaches focus in **9 seconds**, lands on the
+position a sweep says is correct, and then stops moving entirely.
+
+Four things had to be wrong first.
+
+**Proportional control on the gradient is backwards.** The obvious loop — speed
+proportional to the measured slope — moves slowly when far away and fast when
+close, which is the opposite of what you want. Because the defocus curve is flat
+far from focus and steepest just before the peak, so **gradient magnitude is not
+distance to focus**. Measured: 48 units/s at 800 out, 193 units/s at 20 out. It
+overshot and oscillated ±350 units forever.
+
+Hill-climbing on the *sign* alone, halving the step at every reversal, converges
+instead.
+
+**The move is the probe.** The first version wobbled ±A to measure a gradient and
+then moved — 4 phases, 1.64 s per decision. But while travelling, the step itself
+is the wobble: compare this position's sharpness with the last one. One phase,
+0.45 s. Only a stationary controller needs to wobble deliberately.
+
+**The noise estimate has to span the comparison.** Estimating it from the spread
+*within* one phase (150 ms) misses everything the subject does *between* phases
+(360 ms), so subject motion was read as focus signal at 235σ and the direction
+flipped every cycle. Same-position pairs, an ABBA sequence apart, give the right
+timescale.
+
+**A parabola through three points must interpolate, never extrapolate.** Fitting
+the last three measurements and jumping to the vertex cuts convergence from
+12.5 s to 9 s. Without a check that the vertex lies *between* the three
+positions, it jumped 356 units backwards to a place nothing had been measured —
+which is precisely the hunt we are trying to avoid.
+
+And it has to know when it has arrived. Detecting settling by counting
+reversals never fired: reversals come about every third step, so a five-step
+window never contained three. Watching the spread of recent positions works.
+
+Once settled it holds, and only re-acquires when the sharpness drops more than
+4%. Not moving is a feature, not an omission.
+
+---
+
+## Two things that cannot be improved
+
+**Live view tops out at 24.5 fps.** The bridge throttled to 25; removing the
+throttle changed nothing (24.5 against 24.7). 513 KB a frame, 12.6 MB/s, on a
+USB 3.1 Gen 1 link that is nowhere near saturated. The ceiling is the camera.
+
+**JPEG size is not a sharpness proxy.** It would have been free — sharper image,
+more high-frequency content, bigger file — and it does not work here at all:
+correlation 0.08. The sizes sawtooth (676k, 551k, 680k, 612k) because the
+camera's encoder is rate-controlled, so size tracks the bitrate target rather
+than the content.
+
+What does help: decoding at half scale via PIL's draft mode, 11.0 ms to 7.0 ms a
+frame, with the peak moving by 2 units. Quarter and eighth scale are barely
+faster and blunt the measurement badly — peak-to-trough falls from 2.75 to 1.80
+and 1.28 — because high frequency is the thing being measured.
+
+---
+
 ## Not yet measured
 
 - Low-contrast subjects have a shallower slope, so the required move grows.
