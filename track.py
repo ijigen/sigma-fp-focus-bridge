@@ -21,7 +21,6 @@ peak detector to overshoot and no search to get stuck in.
 import argparse
 import io
 import json
-import subprocess
 import sys
 import threading
 import time
@@ -29,7 +28,7 @@ import time
 import numpy as np
 from PIL import Image
 
-BASE = "http://localhost:1025"
+from client import FrameStream, request, set_position
 
 #: 相機宣告的對焦行程，開場會用實際值覆蓋
 LO, HI = 5974, 11116
@@ -39,8 +38,10 @@ DIOPT_K, DIOPT_A, INF_POS = 5.447167e-04, 5.352094e-08, 5974
 
 FOCAL_M, COC_M = 0.045, 0.030e-3
 
-#: 下指令到影像上看得到的時間。量到 193 ms，抓 210 留一點餘裕。
-DEAD_TIME_S = 0.21
+#: 相機管線的延遲：命令送出後，影像要這麼久才反映它。實測 193 ms。
+#: 現在不再用「睡這麼久」的方式等 —— 每張影格自帶 pos_age_ms，超過這個
+#: 值就代表它拍的是新位置。省下的是保守餘裕，而且遇到延遲變動會自動跟上。
+PIPELINE_MS = 195
 #: 每個相位要收幾張影格。死區之後才開始收，收滿就進下一個相位。
 FRAMES_PER_PHASE = 5
 #: 擺動幅度佔景深的比例。實測 10% 看不出來。
@@ -62,17 +63,6 @@ WAKE_DROP = 0.04
 #: 不是寫死的比例 —— 場景對比、光線、主體活動程度都會改變雜訊。
 CONFIDENCE_SIGMA = 1.5
 
-
-
-def api(method, path, body=None, timeout=20):
-    cmd = ["curl", "-s", "--max-time", str(timeout), "-X", method, BASE + path]
-    if body is not None:
-        cmd += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
-    out = subprocess.run(cmd, capture_output=True).stdout
-    try:
-        return json.loads(out) if out else {}
-    except Exception:
-        return {}
 
 
 def distance_m(position):
@@ -125,40 +115,6 @@ def parabolic_vertex(points):
     return -b / (2 * a)
 
 
-class Stream:
-    """背景讀 MJPEG，保留最新影格。
-
-    永遠開著同一條連線。每次重開的話，一次握手就吃掉大半個半週期。
-    """
-
-    def __init__(self):
-        self.proc = subprocess.Popen(
-            ["curl", "-s", "--max-time", "3600", BASE + "/liveview.mjpeg"],
-            stdout=subprocess.PIPE)
-        self.latest = None
-        self._stop = False
-        threading.Thread(target=self._run, daemon=True).start()
-
-    def _run(self):
-        buf = b""
-        while not self._stop:
-            chunk = self.proc.stdout.read(65536)
-            if not chunk:
-                break
-            buf += chunk
-            while True:
-                a = buf.find(b"\xff\xd8")
-                b = buf.find(b"\xff\xd9", a + 2)
-                if a < 0 or b < 0:
-                    break
-                self.latest = (time.time(), buf[a:b + 2])
-                buf = buf[b + 2:]
-
-    def close(self):
-        self._stop = True
-        self.proc.kill()
-
-
 def measure(jpeg, crop=0.4):
     """目標區域的銳利度，除以亮度。
 
@@ -185,24 +141,30 @@ def measure(jpeg, crop=0.4):
     return float(grad / mean), float(mean)
 
 
-def sample_after_settling(stream, want=FRAMES_PER_PHASE, timeout=0.6):
-    """只收「下指令並過了死區時間之後」到達的影格，收滿 want 張為止。
+def sample_after_settling(stream, want=FRAMES_PER_PHASE, timeout=1.2):
+    """收 want 張「確定反映最新位置」的影格。
 
-    早到的那些拍的是上一個位置，把它們算進去等於拿舊資料當新資料。
+    判斷依據是影格自帶的 pos_age_ms，不是我們睡了多久。早到的那些拍的是
+    上一個位置，算進去等於拿舊資料當新資料。
 
     收「固定張數」而不是「固定時間」：時間窗口只有 150 ms 時，影格率稍微
     抖一下就湊不到樣本，實測有一半的週期因此作廢。
     """
-    values, brightness, seen = [], [], None
+    values, brightness = [], []
     until = time.time() + timeout
     while time.time() < until and len(values) < want:
-        if stream.latest and stream.latest[0] != seen:
-            seen = stream.latest[0]
-            got = measure(stream.latest[1])
-            if got:
-                values.append(got[0])
-                brightness.append(got[1])
-        time.sleep(0.002)
+        got = stream.take()
+        if got is None:
+            time.sleep(0.002)
+            continue
+        meta, jpeg = got
+        age = meta.get("pos_age_ms")
+        if age is None or age < PIPELINE_MS:
+            continue                       # 還在管線裡，拍的是上一個位置
+        m = measure(jpeg)
+        if m:
+            values.append(m[0])
+            brightness.append(m[1])
     if len(values) < 3:
         return None
     # 亮度異常的影格丟掉 —— live view 偶爾會回一張在曝光切換中拍的
@@ -223,22 +185,22 @@ def main():
     args = ap.parse_args()
 
     global LO, HI
-    status = api("GET", "/api/status")
+    status = request("GET", "/api/status")
     if not status.get("connected"):
         print("相機沒連上"); return 1
     if status.get("focus_range"):
         LO, HI = status["focus_range"]
-    settings = api("GET", "/api/settings").get("settings", {})
+    settings = request("GET", "/api/settings").get("settings", {})
     f_number = float(settings.get("aperture") or 2.0)
 
     base = float(status.get("focus_position") or (LO + HI) / 2)
     print(f"行程 {LO}–{HI}   起點 {base:.0f}   光圈 f/{f_number}")
-    print(f"死區 {DEAD_TIME_S*1000:.0f} ms   每相位 {FRAMES_PER_PHASE} 張   "
+    print(f"管線 {PIPELINE_MS} ms   每相位 {FRAMES_PER_PHASE} 張   "
           f"擺動 = 景深的 {WOBBLE_DOF_FRACTION*100:.0f}%")
     print(f"{'時間':>6} {'位置':>7} {'距離':>8} {'擺幅':>5} {'差值':>11} "
           f"{'信心':>7}   {'方向':>4} {'速度':>8}")
 
-    stream = Stream()
+    stream = FrameStream()
     time.sleep(1.0)
     t0 = time.time()
     last_move = time.time()
@@ -278,9 +240,8 @@ def main():
 
             target = float(np.clip(base + direction * step_size, LO, HI))
             if not args.dry_run:
-                api("POST", "/api/focus", {"position": int(round(target))})
+                set_position(target)
                 base = target
-            time.sleep(DEAD_TIME_S)
             got = sample_after_settling(stream)
             if got is None:
                 print("  影格不足，跳過這一輪")
@@ -324,7 +285,7 @@ def main():
                 if min(xs) < jumped < max(xs):
                     base = float(np.clip(jumped, LO, HI))
                     if not args.dry_run:
-                        api("POST", "/api/focus", {"position": int(round(base))})
+                        set_position(base)
                     step_size = max(amp * STEP_FLOOR_MULT, (max(xs) - min(xs)) * 0.25)
                     prev_value = None
                     history = history[-1:]
@@ -347,7 +308,7 @@ def main():
         pass
     finally:
         stream.close()
-        api("POST", "/api/focus", {"position": int(round(base))})
+        set_position(base)
     return 0
 
 

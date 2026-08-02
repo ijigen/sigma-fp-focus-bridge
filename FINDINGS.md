@@ -309,9 +309,16 @@ Once settled it holds, and only re-acquires when the sharpness drops more than
 
 ## Two things that cannot be improved
 
-**Live view tops out at 24.5 fps.** The bridge throttled to 25; removing the
-throttle changed nothing (24.5 against 24.7). 513 KB a frame, 12.6 MB/s, on a
-USB 3.1 Gen 1 link that is nowhere near saturated. The ceiling is the camera.
+**Live view produces 30 distinct frames a second.** ~~24.5~~ — that earlier
+figure was the *client*, not the camera: curl piping an MJPEG stream while
+scanning a growing buffer for JPEG markers. Reading the same frames over a
+WebSocket in-process gives 42.5 a second, of which **30 are new** and 30% are
+the same frame fetched again.
+
+Which is a reason to keep a throttle rather than remove one. Those duplicate
+fetches are PTP transactions, the bus runs one at a time, and they come straight
+out of the budget for focus commands. The interval now defaults to 33 ms, which
+sits just above what the camera actually produces.
 
 **JPEG size is not a sharpness proxy.** It would have been free — sharper image,
 more high-frequency content, bigger file — and it does not work here at all:
