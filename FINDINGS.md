@@ -230,6 +230,40 @@ Neither needs a bigger move.
 
 ---
 
+## Two numbers that constrain the controller
+
+**Command to visible change: 193 ms.** About five frames at the 24.7 fps the
+stream actually delivers. So a wobble alternating every frame is impossible —
+the period has to be at least twice the dead time, so under about 2.5 Hz.
+
+This does not rule out lock-in detection; it makes it the right shape. A fixed
+delay is a known phase offset, not an obstacle: wobble continuously, correlate
+at the matching phase.
+
+**Colour mode Off doubles the wobble needed: 3.8 → 7.9 units.** Off applies
+minimal processing, so the metric's slope drops 2.5× while the noise does not.
+Calibrate in the mode you shoot in.
+
+### Measure the wobble in depth of field, not in units
+
+8 units of wobble, across the whole travel:
+
+| Position | Distance | DoF at f/2 | 8 units | of DoF |
+|---|---|---|---|---|
+| 6500 | 332 cm | 650 mm | 52.2 mm | 8.0% |
+| 7500 | 105 cm | 62 mm | 6.2 mm | 9.9% |
+| 9500 | 39 cm | 8 mm | 1.1 mm | 14.1% |
+| 10500 | 28 cm | 4 mm | 0.6 mm | 16.5% |
+
+Nearly constant, which is how a focus scale ought to be laid out. And at f/2.8
+the same 8 units is 7.1% of the depth, at f/5.6 3.5%.
+
+So the budget is a **fraction of depth of field** — call it 15% — and the
+controller works out the amplitude it may use from aperture and distance, both
+of which it knows. Ten percent of the depth of field cannot be seen.
+
+---
+
 ## Not yet measured
 
 - Low-contrast subjects have a shallower slope, so the required move grows.
