@@ -351,6 +351,33 @@ offset back.
 
 ---
 
+## Commands belong on the socket too
+
+Focus commands can go out far faster than frames come in, so deciding and
+actuating do not have to share a rate:
+
+| | rate | cost per command |
+|---|---|---|
+| HTTP POST | 73.8/s | 13.5 ms, all of it waiting for the reply |
+| **WebSocket** | **745/s** | negligible |
+
+The HTTP figure is not a camera limit — it is the round trip. And it is enough
+to break things: an actuation thread sending at 60/s over HTTP spends 810 ms of
+every second waiting, which starved the decision loop. Measured: the decision
+interval went from 0.25 s to between 0.5 and 2.2 s, and tracking error from ±30
+units to ±300. The optimisation made it worse.
+
+Over the WebSocket the send costs nothing and the two stop competing. A focus
+command needs no reply anyway — position is absolute, so a dropped one is
+overwritten by the next.
+
+Worth doing because the rates genuinely differ: a target can only be computed
+when a new frame arrives, but during a fast pull at 400 units/s, commanding at
+frame rate means 13-unit steps — about 15% of the depth of field, enough to see
+as stepping. At 60/s it is 5.4 units.
+
+---
+
 ## Two things that cannot be improved
 
 ### What actually sets the live view rate

@@ -23,7 +23,7 @@ import numpy as np
 from PIL import Image
 
 import detect
-from client import FrameStream, request, set_position
+from client import FrameStream, Motion, request, set_position
 from track import fast_scan
 
 #: 位置 → 距離。三個實測點擬合，見 FINDINGS.md
@@ -107,7 +107,7 @@ def wobble_units(position, f_number):
     return 200
 
 
-def check_and_correct(stream, base, face_m, f_number, lo, hi):
+def check_and_correct(stream, motion, base, face_m, f_number, lo, hi):
     """隱形檢查：現在是不是在峰值上？偏了就修常數，不是修位置。
 
     用 A→B→B→A 的順序，線性漂移自己抵消，而同位置的那一對給出「在比較
@@ -118,22 +118,25 @@ def check_and_correct(stream, base, face_m, f_number, lo, hi):
     """
     amp = wobble_units(base, f_number)
     vals = []
+    # 用 jump 而不是 go —— 擺動要立刻到位才量得準，走斜坡的話量到的是
+    # 移動途中的模糊。而且不能直接呼叫 set_position，那會跟運動執行緒
+    # 互相覆蓋。
     for phase in (+1, -1, -1, +1):
-        set_position(float(np.clip(base + phase * amp, lo, hi)))
+        motion.jump(float(np.clip(base + phase * amp, lo, hi)))
         frames = fresh(stream, want=3)
         if not frames:
-            set_position(base)
+            motion.jump(base)
             return face_m, None, amp
         boxes, _ = detect.faces(frames[-1])
         if not boxes:
-            set_position(base)
+            motion.jump(base)
             return face_m, None, amp
         v = sharpness(frames[-1], max(boxes, key=lambda b: b["w"]))
         if v is None:
-            set_position(base)
+            motion.jump(base)
             return face_m, None, amp
         vals.append(v)
-    set_position(base)
+    motion.jump(base)
 
     s1, s2, s3, s4 = vals
     diff = (s1 + s4) / 2 - (s2 + s3) / 2
@@ -212,6 +215,7 @@ def main():
     base = float(st.get("focus_position") or (lo + hi) / 2)
 
     stream = FrameStream()
+    motion = Motion(base, rate_hz=60.0, max_slew=MAX_SLEW)
     time.sleep(1.2)
 
     settings = request("GET", "/api/settings").get("settings", {})
@@ -254,7 +258,7 @@ def main():
                     k = min(5, max(1, len(arr) // 4))
                     sm = np.convolve(arr[:, 1], np.ones(k) / k, mode="valid")
                     base = float(arr[int(np.argmax(sm)) + k // 2, 0])
-                    set_position(base)
+                    motion.jump(base)
                     print(f"        掃描 {len(pts)} 點 → {base:.0f} "
                           f"({distance_m(base)*100:.0f}cm)")
                 lost_since = None
@@ -281,19 +285,19 @@ def main():
             want = float(np.clip(position_for(d), lo, hi))
 
             now = time.time()
-            dt = max(now - last, 1e-3)
             last = now
             delta = want - base
+            # 只交代目標，斜坡由運動執行緒以 60/s 推 —— 決策 30/s、驅動
+            # 60/s，兩者不必同步。
             if abs(delta) > DEADBAND:
-                step = float(np.clip(delta, -MAX_SLEW * dt, MAX_SLEW * dt))
-                base += step
-                set_position(base)
+                motion.go(want)
+            base = motion.current
 
             # 隱形檢查。追蹤照常進行，這只是順便問一句「常數對嗎」。
             if time.time() - last_check > CHECK_EVERY_S and abs(delta) < DEADBAND * 3:
                 last_check = time.time()
                 new_m, rel, amp = check_and_correct(
-                    stream, base, face_m, f_number, lo, hi)
+                    stream, motion, base, face_m, f_number, lo, hi)
                 if rel is None:
                     print(f"        隱形檢查：判斷不出來（影格或偵測不足）")
                 elif rel == 0.0:
@@ -314,6 +318,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        motion.close()
         stream.close()
     return 0
 
