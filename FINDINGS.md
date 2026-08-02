@@ -467,6 +467,27 @@ Three stages, each doing what only it can:
 During tracking the error held between +7 and +50 units with no reversals and no
 dither, and eyes were detected throughout.
 
+**Calibrate only while the subject is still.** The calibration sweep takes about
+three seconds; a subject who moves during it gives a focus position that does
+not correspond to the face width measured alongside. Two runs on a moving person
+solved 13.3 cm and 15.7 cm — 18% apart, and that becomes 18% of every distance
+estimate afterwards.
+
+Waiting for the face width to hold within 2% over twelve frames fixes it. The
+calibration then returns **15.2 cm**, which is what the systematic bias in the
+detection sweep independently implied — two unrelated measurements agreeing.
+
+With that, tracking settles to **±3 units** and holds there:
+
+```
+6.3s  +18
+6.5s   +7  +3  -0  -1  -3  +3  +1  +2     position pinned at 8101
+```
+
+The catch-up before it, +232 to +404, is the rate limiter doing its job while
+the subject walked in quickly — it closes over about two seconds, which is what
+makes it look pulled rather than snapped.
+
 **The bootstrap is the one thing detection cannot do for itself.** A person at
 1 m with the lens at its closest (23.7 cm) is blurred past recognition — far
 worse than the infinity end, where a face is still found. So the scan earns its

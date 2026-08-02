@@ -41,6 +41,10 @@ MAX_SLEW = 400.0
 DEADBAND = 12.0
 #: 臉寬的低通。偵測框每張都會抖幾個像素，直接餵進幾何會變成持續的抖動。
 WIDTH_SMOOTHING = 0.75
+#: 校正前要求主體多穩。校正要掃約 3 秒，人在那段時間裡移動的話，掃出來
+#: 的合焦位置就不對應當初那個臉寬 —— 實測兩次校正解出 13.3 與 15.7 cm，
+#: 差 18%，而那直接變成 18% 的距離誤差。
+STILL_FRACTION, STILL_FRAMES = 0.02, 12
 #: 連續這麼多張找不到臉，就用對比掃描把焦點帶回大致範圍。
 #:
 #: 偵測有作用範圍：一公尺外的人，鏡頭停在最近端（23.7 cm）時模糊到什麼
@@ -169,6 +173,7 @@ def main():
 
     face_m = None if args.face_cm is None else args.face_cm / 100.0
     smoothed_px = None
+    recent_px = []
     misses = 0
     last = time.time()
     t0 = time.time()
@@ -213,6 +218,19 @@ def main():
                            + (1 - WIDTH_SMOOTHING) * usable)
 
             if face_m is None:
+                # 先等人站定。移動中校正出來的臉寬是錯的，而那個錯誤會
+                # 一路帶進之後所有的距離估計。
+                recent_px.append(face["w"])
+                recent_px = recent_px[-STILL_FRAMES:]
+                if len(recent_px) < STILL_FRAMES:
+                    continue
+                spread = (max(recent_px) - min(recent_px)) / max(np.mean(recent_px), 1e-6)
+                if spread > STILL_FRACTION:
+                    print(f"{time.time()-t0:6.1f}  等待站定（臉寬變動 "
+                          f"{spread*100:.1f}% > {STILL_FRACTION*100:.0f}%）")
+                    time.sleep(0.1)
+                    continue
+                smoothed_px = float(np.mean(recent_px))
                 got = calibrate(stream, smoothed_px, frame_w, base)
                 if got is None:
                     print("  校正失敗，改用預設臉寬")
