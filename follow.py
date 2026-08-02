@@ -30,8 +30,21 @@ from track import fast_scan
 DIOPT_K, DIOPT_A, INF_POS = 5.447167e-04, 5.352094e-08, 5974
 FOCAL_M, SENSOR_W_M = 0.045, 0.036
 
-#: 成年人臉寬的起點。校正會用實測值取代它。
+#: 成年人臉寬的起點。這只是起點 —— 追蹤過程中會自己修正到這個人的實際值。
 DEFAULT_FACE_M = 0.14
+#: 每隔多久做一次隱形檢查。
+#:
+#: 沒有校正階段。要求使用者站著不動讓系統校正，在拍片現場是不可能的，
+#: 而且那幾秒正好是每個鏡頭的開頭。改成在正常追蹤中順便做：擺動 8 個
+#: 單位（景深的 10%，實測看不見）問「現在在峰值上嗎」，答案拿去修正
+#: **臉寬那個常數**，不是修正位置。常數是這個人的性質，修好就不用再問。
+CHECK_EVERY_S = 2.0
+#: 每次檢查最多把常數改動這麼多。一次修完會被單次量測的雜訊帶偏；
+#: 慢慢收斂在幾次檢查內就夠準，而那幾次都在正常拍攝中發生。
+CHECK_GAIN = 0.25
+#: 擺動幅度佔景深的比例。實測 10% 看不出來。
+WOBBLE_DOF_FRACTION = 0.10
+FOCAL_M_LENS, COC_M = 0.045, 0.030e-3
 
 #: 相機管線延遲，影格要這麼久才反映新位置
 PIPELINE_MS = 195
@@ -41,16 +54,17 @@ MAX_SLEW = 400.0
 DEADBAND = 12.0
 #: 臉寬的低通。偵測框每張都會抖幾個像素，直接餵進幾何會變成持續的抖動。
 WIDTH_SMOOTHING = 0.75
-#: 校正前要求主體多穩。校正要掃約 3 秒，人在那段時間裡移動的話，掃出來
-#: 的合焦位置就不對應當初那個臉寬 —— 實測兩次校正解出 13.3 與 15.7 cm，
-#: 差 18%，而那直接變成 18% 的距離誤差。
-STILL_FRACTION, STILL_FRAMES = 0.02, 12
-#: 連續這麼多張找不到臉，就用對比掃描把焦點帶回大致範圍。
+#: 臉不見之後，要等多久才放棄並改對場景。
 #:
-#: 偵測有作用範圍：一公尺外的人，鏡頭停在最近端（23.7 cm）時模糊到什麼
-#: 都認不出來，幾何因此無法啟動。掃描不需要任何偵測就能把焦點帶進範圍，
-#: 這是它在有了偵測之後仍然必要的唯一理由。
-MISSES_BEFORE_SCAN = 12
+#: 拍片時人轉個身、低頭、走出畫面一下再回來是常態，而那段時間裡焦點
+#: 應該**待在原地**。焦點自己跑掉比暫時沒對到主體嚴重得多 —— 前者毀掉
+#: 整個鏡頭，後者只是那一兩秒不夠銳利。
+#:
+#: 分兩種情況，因為它們的含意不同：
+#:   人還在畫面裡（只是臉轉開）→ 幾乎可以無限等，他沒有走
+#:   人也不見了               → 場景可能真的換了，等短一點
+HOLD_WITH_BODY_S = 12.0
+HOLD_WITHOUT_BODY_S = 4.0
 
 
 def distance_m(position):
@@ -72,6 +86,66 @@ def distance_from_face(face_px, frame_w, face_m):
 def face_m_from(face_px, frame_w, distance_m_):
     """反過來：已知距離與像素寬，解出這個人的臉實際多寬。"""
     return distance_m_ * SENSOR_W_M * face_px / (FOCAL_M * frame_w)
+
+
+def wobble_units(position, f_number):
+    """擺多少單位等於景深的 WOBBLE_DOF_FRACTION。
+
+    用單位當預算是錯的：同樣的步數在近端是一大段景深、在遠端微不足道。
+    看得見與否的判準是景深比例，而景深由光圈和距離決定，兩者都已知。
+    """
+    d = distance_m(position)
+    hyper = FOCAL_M_LENS ** 2 / (f_number * COC_M) + FOCAL_M_LENS
+    if d >= hyper:
+        return 40
+    near = d * (hyper - FOCAL_M_LENS) / (hyper + d - 2 * FOCAL_M_LENS)
+    far = d * (hyper - FOCAL_M_LENS) / (hyper - d)
+    want = (far - near) * WOBBLE_DOF_FRACTION
+    for guess in range(1, 200):
+        if abs(distance_m(position + guess) - distance_m(position)) >= want:
+            return guess
+    return 200
+
+
+def check_and_correct(stream, base, face_m, f_number, lo, hi):
+    """隱形檢查：現在是不是在峰值上？偏了就修常數，不是修位置。
+
+    用 A→B→B→A 的順序，線性漂移自己抵消，而同位置的那一對給出「在比較
+    的時間尺度上」的雜訊 —— 主體自己會動，用單一相位內的離散度當門檻會
+    把主體的動作讀成對焦訊號（實測會出現 235σ 的假信心）。
+
+    回傳修正後的 face_m，判斷不出來就原樣回傳。
+    """
+    amp = wobble_units(base, f_number)
+    vals = []
+    for phase in (+1, -1, -1, +1):
+        set_position(float(np.clip(base + phase * amp, lo, hi)))
+        frames = fresh(stream, want=3)
+        if not frames:
+            set_position(base)
+            return face_m, None, amp
+        boxes, _ = detect.faces(frames[-1])
+        if not boxes:
+            set_position(base)
+            return face_m, None, amp
+        v = sharpness(frames[-1], max(boxes, key=lambda b: b["w"]))
+        if v is None:
+            set_position(base)
+            return face_m, None, amp
+        vals.append(v)
+    set_position(base)
+
+    s1, s2, s3, s4 = vals
+    diff = (s1 + s4) / 2 - (s2 + s3) / 2
+    noise = float(np.hypot(s1 - s4, s2 - s3) / np.sqrt(2))
+    scale = sum(vals) / 4
+    if abs(diff) <= 1.5 * max(noise, 0.002 * scale):
+        return face_m, 0.0, amp          # 已經在峰值上，常數是對的
+
+    # diff > 0 表示位置再大一點更銳利 = 真正的主體比我們以為的更近
+    #  = 我們把距離估大了 = 臉寬的假設值太大。反之亦然。
+    rel = float(np.clip(diff / max(scale, 1e-9) * 40.0, -0.3, 0.3))
+    return face_m * (1.0 - CHECK_GAIN * rel), rel, amp
 
 
 def sharpness(jpeg, box=None):
@@ -123,37 +197,6 @@ def target_point(frame_w, frame_h, face, eyes):
     return face["cx"], face["y"] + face["h"] * 0.4
 
 
-def calibrate(stream, face_px, frame_w, start_pos):
-    """用對比法找到這張臉真正的合焦位置，反解出這個人的臉寬。
-
-    只做一次。做完之後幾何就沒有偏差，追蹤階段一次都不需要再擺動 ——
-    而「不需要擺動」正是不會抽風的根本原因。
-    """
-    guess = position_for(distance_from_face(face_px, frame_w, DEFAULT_FACE_M))
-    best_pos, best_val = None, -1.0
-    span, steps = 420.0, 13
-    print(f"  校正：以幾何估計 {guess:.0f} 為中心掃 ±{span/2:.0f}")
-    for i in range(steps):
-        pos = float(np.clip(guess - span / 2 + span * i / (steps - 1),
-                            INF_POS, 11116))
-        set_position(pos)
-        frames = fresh(stream, want=2)
-        if not frames:
-            continue
-        boxes, size = detect.faces(frames[-1])
-        if not boxes:
-            continue
-        v = sharpness(frames[-1], boxes[0])
-        if v is None:
-            continue
-        if v > best_val:
-            best_pos, best_val = pos, v
-    if best_pos is None:
-        return None
-    d = distance_m(best_pos)
-    return best_pos, d
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=60.0)
@@ -171,10 +214,12 @@ def main():
     stream = FrameStream()
     time.sleep(1.2)
 
-    face_m = None if args.face_cm is None else args.face_cm / 100.0
+    settings = request("GET", "/api/settings").get("settings", {})
+    f_number = float(settings.get("aperture") or 2.0)
+    face_m = (args.face_cm / 100.0) if args.face_cm else DEFAULT_FACE_M
+    last_check = time.time()
     smoothed_px = None
-    recent_px = []
-    misses = 0
+    lost_since, last_report = None, 0.0
     last = time.time()
     t0 = time.time()
     print(f"行程 {lo}–{hi}   起點 {base:.0f}")
@@ -187,23 +232,38 @@ def main():
             jpeg = frames[-1]
             boxes, size = detect.faces(jpeg)
             if not boxes:
-                misses += 1
-                if misses >= MISSES_BEFORE_SCAN:
-                    print(f"{time.time()-t0:6.1f}  偵測不到 —— 用對比掃描找回範圍")
-                    pts = fast_scan(stream, lo, hi, seconds=1.6)
-                    if len(pts) >= 10:
-                        arr = np.array(sorted(pts))
-                        k = min(5, max(1, len(arr) // 4))
-                        sm = np.convolve(arr[:, 1], np.ones(k) / k, mode="valid")
-                        base = float(arr[int(np.argmax(sm)) + k // 2, 0])
-                        set_position(base)
-                        print(f"        掃描 {len(pts)} 點 → {base:.0f} "
-                              f"({distance_m(base)*100:.0f}cm)")
-                    misses = 0
-                else:
+                # 臉不見了。先看看人還在不在 —— 轉身跟走掉是兩回事。
+                bodies, _ = detect.humans(jpeg)
+                if lost_since is None:
+                    lost_since = time.time()
+                gone = time.time() - lost_since
+                patience = HOLD_WITH_BODY_S if bodies else HOLD_WITHOUT_BODY_S
+                if gone < patience:
+                    if time.time() - last_report > 1.0:
+                        last_report = time.time()
+                        who = "人還在，只是臉轉開" if bodies else "人也不見了"
+                        print(f"{time.time()-t0:6.1f}  保持 {base:.0f}"
+                              f"（{who}，已 {gone:.1f}s / {patience:.0f}s）")
                     time.sleep(0.05)
+                    continue
+                # 等夠久了才改對場景。到這裡表示主體大概真的不在了。
+                print(f"{time.time()-t0:6.1f}  {gone:.1f}s 沒有主體 —— 改對場景")
+                pts = fast_scan(stream, lo, hi, seconds=1.6)
+                if len(pts) >= 10:
+                    arr = np.array(sorted(pts))
+                    k = min(5, max(1, len(arr) // 4))
+                    sm = np.convolve(arr[:, 1], np.ones(k) / k, mode="valid")
+                    base = float(arr[int(np.argmax(sm)) + k // 2, 0])
+                    set_position(base)
+                    print(f"        掃描 {len(pts)} 點 → {base:.0f} "
+                          f"({distance_m(base)*100:.0f}cm)")
+                lost_since = None
                 continue
-            misses = 0
+            if lost_since is not None:
+                # 臉回來了。不必重新校正 —— 臉寬是這個人的性質，不是這一幀的。
+                print(f"{time.time()-t0:6.1f}  主體回來了（離開 "
+                      f"{time.time()-lost_since:.1f}s），沿用原本的校正")
+                lost_since = None
             face = max(boxes, key=lambda b: b["w"])
             frame_w = size[0]
 
@@ -217,33 +277,6 @@ def main():
                            WIDTH_SMOOTHING * smoothed_px
                            + (1 - WIDTH_SMOOTHING) * usable)
 
-            if face_m is None:
-                # 先等人站定。移動中校正出來的臉寬是錯的，而那個錯誤會
-                # 一路帶進之後所有的距離估計。
-                recent_px.append(face["w"])
-                recent_px = recent_px[-STILL_FRAMES:]
-                if len(recent_px) < STILL_FRAMES:
-                    continue
-                spread = (max(recent_px) - min(recent_px)) / max(np.mean(recent_px), 1e-6)
-                if spread > STILL_FRACTION:
-                    print(f"{time.time()-t0:6.1f}  等待站定（臉寬變動 "
-                          f"{spread*100:.1f}% > {STILL_FRACTION*100:.0f}%）")
-                    time.sleep(0.1)
-                    continue
-                smoothed_px = float(np.mean(recent_px))
-                got = calibrate(stream, smoothed_px, frame_w, base)
-                if got is None:
-                    print("  校正失敗，改用預設臉寬")
-                    face_m = DEFAULT_FACE_M
-                else:
-                    best_pos, d = got
-                    face_m = face_m_from(smoothed_px, frame_w, d)
-                    base = best_pos
-                    print(f"  校正完成：合焦 {best_pos:.0f} = {d*100:.1f}cm"
-                          f"  →  這個人的臉寬 {face_m*100:.1f} cm")
-                last = time.time()
-                continue
-
             d = distance_from_face(smoothed_px, frame_w, face_m)
             want = float(np.clip(position_for(d), lo, hi))
 
@@ -255,6 +288,22 @@ def main():
                 step = float(np.clip(delta, -MAX_SLEW * dt, MAX_SLEW * dt))
                 base += step
                 set_position(base)
+
+            # 隱形檢查。追蹤照常進行，這只是順便問一句「常數對嗎」。
+            if time.time() - last_check > CHECK_EVERY_S and abs(delta) < DEADBAND * 3:
+                last_check = time.time()
+                new_m, rel, amp = check_and_correct(
+                    stream, base, face_m, f_number, lo, hi)
+                if rel is None:
+                    print(f"        隱形檢查：判斷不出來（影格或偵測不足）")
+                elif rel == 0.0:
+                    print(f"        隱形檢查：擺動 {amp} 單位 → 已在峰值上，"
+                          f"臉寬 {face_m*100:.1f} cm 不動")
+                else:
+                    print(f"        隱形檢查：擺動 {amp} 單位（看不見）"
+                          f"  臉寬 {face_m*100:.1f} → {new_m*100:.1f} cm")
+                face_m = new_m
+                last = time.time()
 
             eyes_out, _ = detect.eyes(jpeg)
             eyes = eyes_out[0]["eyes"] if eyes_out else None

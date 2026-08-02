@@ -467,15 +467,29 @@ Three stages, each doing what only it can:
 During tracking the error held between +7 and +50 units with no reversals and no
 dither, and eyes were detected throughout.
 
-**Calibrate only while the subject is still.** The calibration sweep takes about
-three seconds; a subject who moves during it gives a focus position that does
-not correspond to the face width measured alongside. Two runs on a moving person
-solved 13.3 cm and 15.7 cm — 18% apart, and that becomes 18% of every distance
-estimate afterwards.
+### There is no calibration step
 
-Waiting for the face width to hold within 2% over twelve frames fixes it. The
-calibration then returns **15.2 cm**, which is what the systematic bias in the
-detection sweep independently implied — two unrelated measurements agreeing.
+There cannot be one. Nobody on a set is going to stand still for three seconds
+so the camera can measure them, and those three seconds are the beginning of
+every take.
+
+It went through two wrong designs first. A dedicated sweep at startup gave
+13.3 cm on one run and 15.7 cm on the next — 18% apart, because the subject
+moved during the three-second sweep and the face width no longer matched the
+focus position found beside it. Gating on stillness fixed the number and broke
+the product: breathing and ordinary sway exceed a 2% threshold, so it simply
+waited forever.
+
+What works is to remove the step entirely. Start from 14 cm, track immediately,
+and **correct the constant during normal tracking**: every couple of seconds,
+wobble 8 units — 10% of the depth of field, measured to be invisible — and ask
+whether the peak is where the constant says. Any bias adjusts the *constant*,
+not the position, because the constant is a property of the person and stops
+needing correction once it is right.
+
+Measured, walking around normally: it corrected 14.0 → 15.0 cm on its own. Two
+earlier and unrelated estimates put that person at 15.2. The operator is not
+asked for anything and cannot see it happen.
 
 With that, tracking settles to **±3 units** and holds there:
 
