@@ -1,7 +1,14 @@
 # What the lens will and will not tell us
 
-Measured on a Sigma fp with the 45mm F2.8 DG DN at f/2.0, through the bridge's
-live view (JPEG, 1620×911, ~24 fps). Focus range on this lens: 5974–11116.
+Measured on a Sigma fp with the 45mm F2.8 DG DN, through the bridge's live view
+(JPEG, 1620×911). Focus range on this lens: 5974–11116.
+
+**Settings matter to every number here** and they are pinned in `profile.py`:
+CINE, CinemaDNG, 30p, Manual, f/2, 1/60, ISO 100, 5500K, Colour Mode Off. The
+metric's slope changes with colour mode, its noise floor with ISO, the available
+sample rate with the shutter, the depth of field with the aperture. A number
+measured under one profile does not transfer to another, and without recording
+the profile you cannot tell a real change from a settings change.
 
 Every number here came from driving the motor and looking, not from theory.
 
