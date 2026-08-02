@@ -275,7 +275,11 @@ def target_point(frame_w, frame_h, face, eyes):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--seconds", type=float, default=60.0)
+    # 預設一直跑到 Ctrl-C。原本預設 60 秒，而使用者看到的是「運行久一點就會
+    # 閃退」—— 它其實是跑完了。一個跟焦程式跑一分鐘自己關掉，沒有人會把那
+    # 讀成「正常結束」。
+    ap.add_argument("--seconds", type=float, default=None,
+                    help="跑幾秒後自己停。不給就一直跑到 Ctrl-C")
     ap.add_argument("--log", help="把每一幀寫成 JSONL，給 replay.py 重跑用")
     ap.add_argument("--face-cm", type=float, default=None,
                     help="已知臉寬（公分），給了就跳過校正")
@@ -323,7 +327,7 @@ def main():
           + (f"   已學（p={prof['p']:.4g}, q={prof['q']:.3g}）" if prof else ""))
 
     try:
-        while time.time() - t0 < args.seconds:
+        while args.seconds is None or time.time() - t0 < args.seconds:
             meta, jpeg = fresh_with_meta(stream, timeout=0.5)
             if jpeg is None:
                 continue
@@ -500,7 +504,11 @@ def main():
                   f"速度 {ahead.velocity:+6.0f}/s 預補 {ahead.lead:+5.0f}  "
                   f"對焦點 ({tx:.0f},{ty:.0f}) {'眼' if eyes else '臉'}")
     except KeyboardInterrupt:
-        pass
+        print("\n中斷")
+    else:
+        if args.seconds is not None:
+            print(f"\n跑滿 {args.seconds:.0f} 秒，結束"
+                  f"（不給 --seconds 就會一直跑到 Ctrl-C）")
     finally:
         if logf:
             logf.close()
