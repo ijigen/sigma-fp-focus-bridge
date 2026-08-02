@@ -444,6 +444,36 @@ on. The per-subject calibration needs no one to measure anything.
 
 ---
 
+## End to end
+
+`follow.py`, running against a person walking towards the camera:
+
+```
+0.8s   nothing detectable    → contrast scan → 7163 (138cm)
+       calibrate             → focus at 7498 = 104.8cm
+                             → this person's face is 13.3cm wide
+6.5s   tracking
+       face 274px → 403px,  98cm → 67cm,  position 7589 → 8228
+```
+
+Three stages, each doing what only it can:
+
+| Stage | Uses | Needed because |
+|---|---|---|
+| bootstrap | contrast scan | detection has a range; with the lens at the wrong end nothing is recognisable |
+| calibrate | contrast + face width | solves this person's face width, removing the geometry bias |
+| track | geometry alone | nothing is probed, so nothing can hunt |
+
+During tracking the error held between +7 and +50 units with no reversals and no
+dither, and eyes were detected throughout.
+
+**The bootstrap is the one thing detection cannot do for itself.** A person at
+1 m with the lens at its closest (23.7 cm) is blurred past recognition — far
+worse than the infinity end, where a face is still found. So the scan earns its
+place, but only as a way in.
+
+---
+
 ## Not yet measured
 
 - Low-contrast subjects have a shallower slope, so the required move grows.
