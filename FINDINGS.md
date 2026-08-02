@@ -86,6 +86,87 @@ necessary.
 
 ---
 
+## Direction without moving: occlusion
+
+If a hand covers the poster, the hand is nearer. That is geometry, not optics —
+no aberration, no wobble, no training. And we always know what the current focus
+plane is, because it is whatever is sharpest, so the ordering of *anything else*
+against it gives a direction immediately.
+
+Measured: focus locked on the poster at 7529, a hand held in front of it.
+Sweeping and measuring sharpness **only inside the changed region** (the mask
+eroded by 10px, so the occlusion boundary itself does not count):
+
+```
+hand in focus at  8812
+poster in focus at 7529
+                  +1283 units apart
+```
+
+At 1283 units of defocus, contrast needs a 35-unit wobble to say anything — deep
+in the useless regime. A contrast-only system focused on the poster **cannot
+find that hand** without a full search, which is exactly the hunt that ruins a
+take. Occlusion gave the direction from one frame.
+
+**It also settled a calibration fact for free:** the hand must be nearer, and it
+focuses at a higher number, so **larger position = closer**.
+
+The useful corollary: once the direction is known, the distance does not have to
+be. Move that way and stop at the peak. Nothing reverses, so nothing hunts.
+
+Other ordinal cues, all of which give a side rather than a distance: relative
+size of a known object, height in frame under a level camera, motion parallax
+when the camera moves.
+
+---
+
+## Position to distance
+
+Two measured points — a poster at 98.7 cm focusing at 7529, a hand at ~54 cm
+focusing at 8812 — assuming position is linear in dioptres:
+
+```
+distance(m) = 1 / (0.0006537 × (position − 5979))
+```
+
+**The fit validates itself.** It puts infinity at position 5979. The camera
+reports the bottom of its focus travel as 5974, which was never given to the
+fit. Five units apart, on a range of 5142.
+
+| | Position | Distance |
+|---|---|---|
+| travel minimum | 5974 | infinity |
+| wardrobe, first scene | 6887 | 168 cm |
+| poster | 7529 | 98.7 cm (measured) |
+| hand | 8812 | 54 cm (measured) |
+| travel maximum | 11116 | 29.8 cm |
+
+The lens is specified at 24 cm minimum focus, not 30 cm. Either the reported
+travel does not reach the mechanical stop, or the two are measured from
+different references. Unresolved, and it does not affect anything above.
+
+**This is the per-lens calibration the geometry path needs, and it takes two
+measurements.** Point the camera at something, focus it, say how far away it is,
+twice.
+
+### Which closes the loop
+
+Face width in pixels gives distance, and distance gives position:
+
+```
+distance(m) = 0.14 × 0.045 × 1620 / (0.036 × face_width_px)
+```
+
+Faces are 13–16 cm wide, and assuming 14 puts the position out by −189 to +120
+units.
+
+The micro-wobble regime is ±350 units.
+
+**So acquisition always lands inside the range where tracking takes over**, and
+neither stage ever has to search for the direction.
+
+---
+
 ## What this implies
 
 Two regimes, with different sources of direction:
