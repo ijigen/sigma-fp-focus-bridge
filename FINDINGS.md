@@ -198,10 +198,40 @@ Both can be produced by the camera driving itself. No manual labelling.
 
 ---
 
+## Does it survive a live subject?
+
+Yes, with less margin than the static numbers suggest.
+
+Focus locked, a person at about 1 m, 31 seconds, 12 fps. Every frame-to-frame
+change in the metric is the subject, not the focus:
+
+| | change per frame | wobble needed to beat it 3:1 |
+|---|---|---|
+| standing still | 0.000367 | 2.6 units |
+| moving back and forth | 0.000563 | 3.9 units |
+| natural sway | 0.000453 | 3.2 units |
+
+Against sensor noise alone the wobble needed was 0.4–3.4 units. Against a living
+subject it is 3–4. Still 0.08% of travel, still invisible, but the margin is
+gone rather than generous.
+
+**A person standing still is four times noisier than a static poster**
+(0.000367 against 0.00009). Breathing and micro-movement, not the sensor. The
+subject is the noise source, so the fixes are about the subject, not the camera:
+
+- **Sample faster.** This ran at 12 fps because frames were being written to
+  disk; live view does 24. Halving the gap halves how far the subject moves
+  between the two samples.
+- **Lock-in detection.** Wobble at a fixed frequency and keep only that
+  component. Subject motion lives at other frequencies and is rejected. This is
+  standard instrument practice and usually buys an order of magnitude.
+
+Neither needs a bigger move.
+
+---
+
 ## Not yet measured
 
-- Everything above is a **static** target. A moving subject changes the image
-  between the two frames of a wobble, which is the confound that matters most.
 - Low-contrast subjects have a shallower slope, so the required move grows.
   The controller has to measure its own confidence at runtime rather than
   trusting a table.
