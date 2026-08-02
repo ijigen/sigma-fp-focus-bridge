@@ -177,8 +177,16 @@ def sharpness(jpeg, box=None):
                   + np.abs(np.diff(a, axis=0)).mean()) / mean)
 
 
-def fresh(stream, want=1, timeout=1.0):
-    """收 want 張確定反映最新位置的影格。"""
+def fresh(stream, want=1, timeout=1.0, settled=True):
+    """收影格。settled=True 表示只要「確定反映最新位置」的那些。
+
+    追蹤時要 settled=False。運動執行緒以 60/s 持續微調位置，所以位置永遠
+    是「剛剛才變的」，pos_age_ms 一直很小 —— 用穩定條件去濾，一張都收不到，
+    每次都空等到逾時。實測 8 秒只跑出一次更新。
+
+    量測時才要 settled=True：擺動和掃描都是「移到某處、停下、量」，那時
+    早到的影格拍的是上一個位置，算進去等於拿舊資料當新資料。
+    """
     out, until = [], time.time() + timeout
     while time.time() < until and len(out) < want:
         got = stream.take()
@@ -186,7 +194,7 @@ def fresh(stream, want=1, timeout=1.0):
             time.sleep(0.002)
             continue
         meta, jpeg = got
-        if (meta.get("pos_age_ms") or 0) >= PIPELINE_MS:
+        if not settled or (meta.get("pos_age_ms") or 0) >= PIPELINE_MS:
             out.append(jpeg)
     return out
 
@@ -230,7 +238,7 @@ def main():
 
     try:
         while time.time() - t0 < args.seconds:
-            frames = fresh(stream)
+            frames = fresh(stream, settled=False, timeout=0.5)
             if not frames:
                 continue
             jpeg = frames[-1]
@@ -275,6 +283,14 @@ def main():
             # 距離 —— 人轉個頭不代表他移動了。
             usable = detect.trusted_width(face)
             if usable is None:
+                # 轉太多，這一幀不更新距離。要說出來 —— 靜默跳過的話，
+                # 使用者看到的是程式沒有反應，跟當掉分不出來。
+                if time.time() - last_report > 1.0:
+                    last_report = time.time()
+                    import math
+                    print(f"{time.time()-t0:6.1f}  保持 {base:.0f}"
+                          f"（臉轉了 {abs(math.degrees(face['yaw'] or 0)):.0f}°，"
+                          f"超過 {detect.MAX_TRUSTED_YAW_DEG:.0f}° 就不採信距離）")
                 time.sleep(0.02)
                 continue
             smoothed_px = (usable if smoothed_px is None else

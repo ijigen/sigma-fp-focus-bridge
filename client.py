@@ -84,7 +84,6 @@ class FrameStream:
 
     def close(self):
         self._stop.set()
-        self._cmd.close()
 
 
 class Commands:
@@ -198,3 +197,4 @@ class Motion:
 
     def close(self):
         self._stop.set()
+        self._cmd.close()
