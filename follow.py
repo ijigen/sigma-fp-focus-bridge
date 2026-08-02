@@ -202,9 +202,15 @@ def main():
             face = max(boxes, key=lambda b: b["w"])
             frame_w = size[0]
 
-            smoothed_px = (face["w"] if smoothed_px is None else
+            # 轉太多的那幾幀不拿來估距離。臉還在、對焦點還跟著，只是不更新
+            # 距離 —— 人轉個頭不代表他移動了。
+            usable = detect.trusted_width(face)
+            if usable is None:
+                time.sleep(0.02)
+                continue
+            smoothed_px = (usable if smoothed_px is None else
                            WIDTH_SMOOTHING * smoothed_px
-                           + (1 - WIDTH_SMOOTHING) * face["w"])
+                           + (1 - WIDTH_SMOOTHING) * usable)
 
             if face_m is None:
                 got = calibrate(stream, smoothed_px, frame_w, base)

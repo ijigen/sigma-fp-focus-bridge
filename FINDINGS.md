@@ -474,6 +474,36 @@ place, but only as a way in.
 
 ---
 
+## Turning the head: smaller than feared, and the obvious fix is wrong
+
+A face turned 45° projects to cos(45°) = 0.71 of its width, which would read as
+the subject having stepped 40% further away. At 1 m that is 40 cm — far outside
+anything the tracker could absorb.
+
+Measured, at a fixed distance, turning through −40°:
+
+| | variation |
+|---|---|
+| raw face width | **2.9%** (233–276 px) |
+| divided by cos(yaw) | 3.4% |
+
+**The correction makes it worse.** Vision's box is square — height and width are
+identical to the pixel — so it is tracking the extent of the head, not the
+projection of the face, and it barely foreshortens: at −35.8° the cosine model
+predicts 19% narrower and the measurement says 7%.
+
+2.9% of width is about 3% of distance, 3 cm at a metre. Ignorable.
+
+So: a gate, not a correction. Frames beyond 40° of yaw do not update the
+distance — the face is still tracked and the focus point still follows it, but
+turning your head is not the same as moving.
+
+Full profile was not reached in this test, and detection itself probably fails
+before the geometry does. `faceCaptureQuality` is not populated by the
+rectangles request; it needs its own request.
+
+---
+
 ## Not yet measured
 
 - Low-contrast subjects have a shallower slope, so the required move grows.

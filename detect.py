@@ -42,12 +42,47 @@ def _box(obs, size):
     height = bb.size.height * h
     # Vision 的 y 從底部往上算
     y = (1.0 - bb.origin.y - bb.size.height) * h
-    return {
+    out = {
         "x": float(x), "y": float(y),
         "w": float(width), "h": float(height),
         "cx": float(x + width / 2), "cy": float(y + height / 2),
         "confidence": float(getattr(obs, "confidence", lambda: 1.0)()),
     }
+    # 臉的朝向。轉頭會讓視寬縮成 cos(yaw) 倍 —— 轉 45 度就是 0.71，幾何
+    # 會誤判成退後 40%。有了角度就能修正回來。
+    for name in ("yaw", "pitch", "roll"):
+        fn = getattr(obs, name, None)
+        v = fn() if fn is not None else None
+        out[name] = None if v is None else float(v)
+    q = getattr(obs, "faceCaptureQuality", None)
+    out["quality"] = None if q is None or q() is None else float(q())
+    return out
+
+
+#: 超過這個角度就不信這一幀的臉寬。門檻而不是修正 —— 理由見下。
+MAX_TRUSTED_YAW_DEG = 40.0
+
+
+def trusted_width(face):
+    """可以拿來換算距離的臉寬，轉太多就回 None。
+
+    直覺上該除以 cos(yaw) 把轉頭造成的縮短補回來。**實測不要那樣做**：
+    一個人在固定距離轉頭到 -40 度，臉寬的總變異只有 2.9%，而除以 cos 之後
+    變成 3.4% —— 修正讓它更糟。
+
+    原因是 Vision 回的框是正方形的（臉高與臉寬數值完全相同），量的是頭的
+    範圍而不是臉的投影寬度，所以本來就對轉頭有抵抗力：轉到 -35.8 度時
+    餘弦模型預測縮 19%，實際只縮 7%。
+
+    2.9% 的變異換算成距離誤差約 3%，在一公尺是 3 公分，可以忽略。真正的
+    側臉（接近 90 度）還沒量過，那時偵測本身大概也已經失效，所以這裡設
+    門檻而不是外推。
+    """
+    import math
+    yaw = face.get("yaw")
+    if yaw is not None and abs(math.degrees(yaw)) > MAX_TRUSTED_YAW_DEG:
+        return None
+    return face["w"]
 
 
 def faces(jpeg: bytes):
