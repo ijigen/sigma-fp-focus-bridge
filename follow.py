@@ -54,6 +54,12 @@ DEFAULT_FACE_M = 0.14
 #: 代價是丟掉約三分之一的樣本。可以接受 —— 偏差是緩慢變化的常數，不需要
 #: 每一幀都有貢獻，而餵進髒樣本會讓它往錯的方向跑。
 MAX_SMEAR_PX = 5.0
+#: 鏡頭自學：留多少幀、多久重擬一次。
+#:
+#: 這取代了「請使用者站五個位置量測」那條路。站定本身就是問題：一次掃描
+#: 三秒半，人一定會晃，臉寬和掃出來的位置不是同一個瞬間的東西。從一般使用
+#: 的紀錄抽反而更準（實測 RMS 55 對上站定量測的 159，景深半寬 90）。
+LEARN_KEEP, LEARN_EVERY_S = 6000, 60.0
 #: 散景那條路多久沒擬出東西，才回頭用擺動。這段時間內主體等於沒在動 ——
 #: 而擺動正是為了在沒有調變的時候製造調變。
 BIAS_STALE_S = 8.0
@@ -313,6 +319,10 @@ def main():
     ap.add_argument("--seconds", type=float, default=None,
                     help="跑幾秒後自己停。不給就一直跑到 Ctrl-C")
     ap.add_argument("--log", help="把每一幀寫成 JSONL，給 replay.py 重跑用")
+    ap.add_argument("--ab", metavar="p,q",
+                    help="每 5 秒在存檔的鏡頭模型和這一組之間切換，做對照實驗。"
+                         "兩個模型輪流面對同一段移動，才比得出來 —— 分兩次跑"
+                         "各走一趟，走法不同，比到的是走法不是模型")
     ap.add_argument("--face-cm", type=float, default=None,
                     help="已知臉寬（公分），給了就跳過校正")
     args = ap.parse_args()
@@ -326,14 +336,24 @@ def main():
     focal_mm = float((st.get("camera_status") or {}).get("lens_focal_mm") or 45.0)
 
     # 這顆鏡頭學過了嗎？沒有的話還是能跑，但要講清楚它在用別顆鏡頭的常數。
+    # 鏡頭是在一般使用中自己學的 —— 不需要使用者配合任何步驟。每一幀的
+    # （臉寬, 位置, 銳利度）都留著，累積夠了就重擬一次（見 lens.learn）。
+    learn_rows, last_learn = [], time.time()
+    alt = None
+    if args.ab:
+        pv, qv = (float(v) for v in args.ab.split(","))
+        alt = {"p": pv, "q": qv, "inf_pos": float(lo)}
+        print(f"對照實驗：每 5 秒切換   A = 存檔的   B = p={pv:.5g} q={qv:.3g}")
+    base_prof, ab_which = None, "A"
+
     bias = defocus.BiasTracker()
     ahead = predict.Predictor()
     prof = lens.load(st)
     if prof is None:
         print(f"⚠️  沒有這顆鏡頭（{focal_mm:.0f}mm，行程 {lo}–{hi}）的資料，"
               f"改用舊鏡頭的常數。")
-        print("   實測那樣平均偏掉 7.7 個景深。先跑 lens_fit.py 學一次，"
-              "一次就夠，之後自動沿用。")
+        print("   實測那樣平均偏掉 7.7 個景深。正常用一分鐘左右它就會自己"
+              "學好並存起來，不需要你做任何事。")
 
     # 給 replay.py 用的記錄。不要去刮印出來的文字 —— 那裡的時間戳只有 0.1 秒
     # 解析度，重放時把樣本擠成每 0.1 秒一筆，預測器的視窗因此裝不滿而整個
@@ -365,6 +385,12 @@ def main():
             if jpeg is None:
                 continue
             now_frame = time.time()
+            if alt is not None:
+                if base_prof is None:
+                    base_prof = prof
+                want_b = int((now_frame - t0) // 5.0) % 2 == 1
+                ab_which = "B" if want_b else "A"
+                prof = alt if want_b else base_prof
             boxes, size = detect.faces(jpeg)
             if not boxes:
                 # 臉不見了。先看看人還在不在 —— 轉身跟走掉是兩回事。
@@ -490,6 +516,25 @@ def main():
 
             now = time.time()
             last = now
+            if blur is not None:
+                learn_rows.append((usable, float(shot_at if shot_at is not None
+                                                 else base), blur))
+                if len(learn_rows) > LEARN_KEEP:
+                    del learn_rows[:len(learn_rows) - LEARN_KEEP]
+            if (alt is None and now - last_learn > LEARN_EVERY_S
+                    and len(learn_rows) > 200):
+                last_learn = now
+                lens.add_samples(st, learn_rows)
+                learn_rows = []
+                store = lens.load_samples(st)
+                pairs = lens.learn(store)
+                got = lens.fit(pairs, float(lo))
+                if got:
+                    lens.save(st, got[0], got[1], pairs)
+                    prof = dict(prof or {}, p=got[0], q=got[1], inf_pos=float(lo))
+                    print(f"        鏡頭自學更新：p={got[0]:.5g} q={got[1]:.3g}"
+                          f"（累積 {len(store)} 幀，{len(pairs)} 個對應點）")
+
             fit = bias.update(now) if prof else None
             if fit:
                 print(f"        散景修正：誤差散布 {fit['spread']:.0f} 單位／"
@@ -558,6 +603,7 @@ def main():
                     # 0.5 m/s 橫向移動就塗抹 10.5 像素 —— 是容許彌散圓
                     # （1.35 像素）的八倍。要分辨得出來，得先看得到臉在畫面
                     # 上移動多快。
+                    "ab": ab_which if alt is not None else None,
                     "blur": round(blur, 5) if blur is not None else None,
                     "cx": round(float(face["cx"]), 1),
                     "cy": round(float(face["y"] + face["h"] / 2), 1),
@@ -574,6 +620,8 @@ def main():
             print(f"\n跑滿 {args.seconds:.0f} 秒，結束"
                   f"（不給 --seconds 就會一直跑到 Ctrl-C）")
     finally:
+        if prof is not None and learn_rows:
+            lens.add_samples(st, learn_rows)      # 沒滿一輪的也留著
         if logf:
             logf.close()
         motion.close()

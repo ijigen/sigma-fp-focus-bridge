@@ -103,7 +103,8 @@ def main():
     st = request("GET", "/api/status")
     prof = lens.load(st)
     if prof is None:
-        raise SystemExit("這顆鏡頭還沒學過，先跑 lens_fit.py")
+        raise SystemExit("這顆鏡頭還沒學過 —— 先用 follow.py 正常跑一分鐘，"
+                         "它會自己學好")
     lo, hi = st["focus_range"]
 
     data = load(args.log)
