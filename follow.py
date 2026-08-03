@@ -60,6 +60,9 @@ MAX_SMEAR_PX = 5.0
 #: 三秒半，人一定會晃，臉寬和掃出來的位置不是同一個瞬間的東西。從一般使用
 #: 的紀錄抽反而更準（實測 RMS 55 對上站定量測的 159，景深半寬 90）。
 LEARN_KEEP, LEARN_EVERY_S = 6000, 60.0
+#: 還沒學過的鏡頭多久試一次。比 LEARN_EVERY_S 短 —— 那時候每一秒都在對錯的
+#: 地方，早一點學起來就早一點好。
+LEARN_FIRST_S = 20.0
 #: 散景那條路多久沒擬出東西，才回頭用擺動。這段時間內主體等於沒在動 ——
 #: 而擺動正是為了在沒有調變的時候製造調變。
 BIAS_STALE_S = 8.0
@@ -483,36 +486,46 @@ def main():
             # 距離只拿來顯示 —— 用相機回報的焦距，不是寫死的 45mm
             d = face_m * (focal_mm / 1000.0) * frame_w / (
                 SENSOR_W_M * max(smoothed_px, 1e-6))
+            # 銳利度要**不管有沒有鏡頭資料都量** —— 沒有資料的時候正是要學的
+            # 時候。先前把這段放進 if prof 裡面，於是新鏡頭第一幀就 crash，
+            # 而且永遠學不起來（雞生蛋）。
+            #
+            # 取垂直於移動方向的那一軸，把動態模糊排除掉（見 blurness）。
+            # 兩個方向都被塗抹時（斜向移動）就整幀不採用 —— 沒有乾淨的軸可選，
+            # 硬用等於拿動態模糊當失焦。
+            shot_at = meta.get("pos")
+            dt_f = max(now_frame - last_face_t, 1e-3)
+            sx = abs(face["cx"] - prev_cx) / dt_f / 60.0 if prev_cx is not None else 0.0
+            fcy = face["y"] + face["h"] / 2
+            sy = abs(fcy - prev_cy) / dt_f / 60.0 if prev_cy is not None else 0.0
+            axis = 0 if sx >= sy else 1
+            blur = (defocus.blurness(jpeg, face, axis=axis)
+                    if (sx * sx + sy * sy) ** 0.5 <= MAX_SMEAR_PX else None)
+            prev_cx, prev_cy, last_face_t = face["cx"], fcy, now_frame
+
+            # 幾何目標：學過的鏡頭用學到的曲線，沒學過的先借舊鏡頭的常數。
+            # 兩條路都要接散景偏差修正 —— 冷啟動時尤其需要。
+            #
+            # 先前偏差修正綁在 if prof 裡面，於是沒學過的鏡頭完全沒有修正，
+            # 焦點始終落在真正峰值的同一側，每個臉寬區間的銳利度都是單調的，
+            # 擬不出頂點 —— 永遠學不起來。要找到峰值就必須在兩側都待過，而
+            # 偏差修正正好會把焦點掃過去。
             if prof:
                 geom = lens.position_for_width(
                     smoothed_px, prof["p"], prof["q"], prof["inf_pos"], lo, hi)
-                if geom is None:
-                    continue
-                # 散景把幾何的系統性偏差修掉。幾何有號但粗（155 單位），
-                # 散景準（10 單位）但沒有正負號 —— 合起來才夠用，而 f/1.4
-                # 的景深只有 ±100，光靠幾何是不夠的。
-                # 取垂直於移動方向的那一軸，把動態模糊排除掉（見 blurness）。
-                # 兩個方向都被塗抹時（斜向移動）就整幀不採用 —— 沒有乾淨的
-                # 軸可選，硬用等於拿動態模糊當失焦。
-                shot_at = meta.get("pos")
-                dt_f = max(now_frame - last_face_t, 1e-3)
-                sx = abs(face["cx"] - prev_cx) / dt_f / 60.0 if prev_cx is not None else 0.0
-                fcy = face["y"] + face["h"] / 2
-                sy = abs(fcy - prev_cy) / dt_f / 60.0 if prev_cy is not None else 0.0
-                # 軸選垂直於移動方向的（拿掉一部分），門檻看**總**塗抹量
-                # （縮放和轉動沒有乾淨的軸，只能整幀丟掉）
-                axis = 0 if sx >= sy else 1
-                blur = (defocus.blurness(jpeg, face, axis=axis)
-                        if (sx * sx + sy * sy) ** 0.5 <= MAX_SMEAR_PX else None)
-                prev_cx, prev_cy, last_face_t = face["cx"], fcy, now_frame
-                if shot_at is not None:
-                    bias.add(time.time(), float(shot_at) - geom, blur)
-                want = float(np.clip(
-                    ahead.predict(now_frame, geom + bias.bias()), lo, hi))
             else:
-                want = float(np.clip(
-                    position_for(distance_from_face(smoothed_px, frame_w, face_m)),
-                    lo, hi))
+                geom = position_for(
+                    distance_from_face(smoothed_px, frame_w, face_m))
+            if geom is None:
+                continue
+            geom = float(np.clip(geom, lo, hi))
+            # 散景把幾何的系統性偏差修掉。幾何有號但粗（155 單位），散景準
+            # （10 單位）但沒有正負號 —— 合起來才夠用，而 f/1.4 的景深只有
+            # ±100，光靠幾何是不夠的。
+            if shot_at is not None:
+                bias.add(time.time(), float(shot_at) - geom, blur)
+            want = float(np.clip(
+                ahead.predict(now_frame, geom + bias.bias()), lo, hi))
 
             now = time.time()
             last = now
@@ -521,8 +534,9 @@ def main():
                                                  else base), blur))
                 if len(learn_rows) > LEARN_KEEP:
                     del learn_rows[:len(learn_rows) - LEARN_KEEP]
-            if (alt is None and now - last_learn > LEARN_EVERY_S
-                    and len(learn_rows) > 200):
+            # 沒有鏡頭資料時學得更勤 —— 那時候每一秒都在對錯的地方
+            due = LEARN_EVERY_S if prof else LEARN_FIRST_S
+            if alt is None and now - last_learn > due and len(learn_rows) > 200:
                 last_learn = now
                 lens.add_samples(st, learn_rows)
                 learn_rows = []
@@ -535,7 +549,7 @@ def main():
                     print(f"        鏡頭自學更新：p={got[0]:.5g} q={got[1]:.3g}"
                           f"（累積 {len(store)} 幀，{len(pairs)} 個對應點）")
 
-            fit = bias.update(now) if prof else None
+            fit = bias.update(now)
             if fit:
                 print(f"        散景修正：誤差散布 {fit['spread']:.0f} 單位／"
                       f"{fit['n']} 幀 → 幾何偏差 {fit['bias']:+.0f}")
@@ -620,7 +634,7 @@ def main():
             print(f"\n跑滿 {args.seconds:.0f} 秒，結束"
                   f"（不給 --seconds 就會一直跑到 Ctrl-C）")
     finally:
-        if prof is not None and learn_rows:
+        if learn_rows:
             lens.add_samples(st, learn_rows)      # 沒滿一輪的也留著
         if logf:
             logf.close()
