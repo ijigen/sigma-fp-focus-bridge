@@ -742,12 +742,25 @@ quantisation) — not the 195 ms the code assumed.
 | 30/s | 0.28 | 7.6% |
 
 Sparse writing is no better — slightly worse. A single write takes 28.6 ms, and
-the queue already coalesces superseded positions. The maximum gap is 235–239 ms
-under every condition, and one frame is 33.4 ms: exactly seven. Congestion varies
-with load; a constant does not.
+the queue already coalesces superseded positions.
 
-Frames are delayed, not dropped, so the cost is a 230 ms blackout — at 500
-units/s of subject motion, 115 units unobserved, more than a depth of field.
+In the shorter runs (8 s) the largest gap landed on 235–239 ms under every
+condition, and one frame is 33.4 ms: 7.04 of them. Congestion varies with load;
+that did not. **But longer runs (18 s) produced gaps of 437, 638, 839 and 1243
+ms**, so the honest statement is that stalls come in units of roughly seven
+frames, not that they are always seven. An earlier version of this section
+claimed a fixed seven; that was generalising from the short runs.
+
+**Whether the frames are delayed or dropped is not established.** Frame *rate*
+fell only 4% (30.2 → 29.1/s) while gaps accounted for far more than 4% of the
+time, which implies the missing frames arrive later in a burst — but the direct
+check (are the sequence numbers contiguous across a stall?) timed out and was
+never repeated. It matters: if they are merely late, the subject's trajectory
+during the blackout is recoverable from the burst, and the tracker currently
+throws it away by keeping only the newest frame.
+
+Either way the cost is a ~230 ms hole in the feedback — at 500 units/s of subject
+motion, 115 units unobserved, more than a depth of field.
 **Focus control switches off its own feedback.** Nothing on our side changes it;
 what changes is whether the consumer drops stale frames or queues them.
 
