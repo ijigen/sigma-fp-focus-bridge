@@ -618,6 +618,173 @@ rectangles request; it needs its own request.
 
 ---
 
+## Motion blur is indistinguishable from defocus, and it is larger
+
+The blur metric asks how blurred a region is. It cannot ask *why*.
+
+    image smear = focal length × (speed / distance) × exposure
+
+28mm, 1/60 s, a person at 1 m moving 0.5 m/s sideways: **10.5 px**, against a
+circle of confusion of 1.35 px. Eight times larger than the thing we are trying
+to measure.
+
+Measured on frames that were already in focus (defocus under 45 units, minus the
+tracked bias; depth of field is ±90):
+
+| Smear | Metric |
+|---|---|
+| 0–2 px | 0.3373 |
+| 2–5 px | 0.2550 |
+| 5–10 px | 0.1854 |
+| 10 px + | 0.1555 |
+
+The metric halves while focus does not move — it impersonates about 150 units of
+defocus, 1.7× the depth of field. And it lands in the worst possible place: the
+bias tracker gets its spread from tracking lag, so it samples exactly when the
+subject is moving.
+
+**Direction separates some of it.** Motion smears along the direction of travel;
+defocus is isotropic. Taking only the gradient perpendicular to the measured
+motion loses nothing in defocus sensitivity (peak-to-300-units contrast: both
+axes 3.27, horizontal 3.24, vertical 3.25) and cuts the contamination from
+2.17× to 1.74×.
+
+**The rest has to be thrown away.** Perpendicular only works for pure lateral
+translation. A subject approaching scales the image — that smears radially, and
+no axis is clean — which is precisely when tracking matters most. Head rotation
+too. The data shows a cliff at 5 px (0–2 and 2–5 differ by 4%, ≈11 units of
+apparent defocus; 5–10 drops to 0.1663), so frames above it are dropped:
+
+    residual correlation   −0.39 → −0.11
+    residual bias          11 units, against a 90-unit depth of field
+    frames kept            69%
+
+---
+
+## Everything about position ↔ distance belongs to the lens
+
+Swapping the 45mm for a 28mm changed even the focus travel: **5974–11116 becomes
+3168–14296**. Reusing the old constants put the prediction an average of **7.7
+depths of field** out, with none of five stations inside.
+
+But the distance cancels. With `1/distance = K·x + A·x²` and `distance = S /
+face_px` (S absorbing both the real face size and the focal length):
+
+```
+face_px = (S·K)·x + (S·A)·x²        x = position − infinity
+```
+
+Two coefficients, and fitting them needs no distance measurement at all — only
+"how wide is the face" and "where was it actually sharp", both of which the
+camera and the frame already provide. Infinity is taken as the reported bottom of
+travel; the free-parameter fit puts it within 5 units of that.
+
+**Asking the user to stand at five stations does not work**, and not only because
+nobody would. A scan takes 3.6 s, a standing person drifts, and the face width
+and the scanned peak then belong to different instants; every model fitted to
+such data lands at 270–320 units of residual against a 90-unit depth of field.
+The camera's own AF as a teacher is worse: it put a 725 px face at 12701 and a
+*nearer* 899 px face at 8831 — impossible, and it was believed.
+
+**Ordinary use provides better data than any procedure.** Tracking lag means each
+face width is visited across a range of positions; the sharpest position in that
+range is the answer. Fit a parabola per width bin, bootstrap the vertex. The
+parabolas are shallow (R² 0.01–0.07) but there are thousands of samples, and the
+vertex holds to ±59–73 units.
+
+A property worth noticing: **the better the model, the weaker the learning
+signal** — small tracking error means each width is visited over a narrow range,
+and no vertex can be fitted. It learns when it needs to.
+
+Not solved: a cold start inside one session. Two 100-second attempts failed, both
+because most width bins never bracketed the peak. That needs deliberate
+exploration, which is fine — it happens once per lens, not while shooting.
+
+---
+
+## Rate limits belong in the units physics uses
+
+A gate on "face width may not change more than 900 px per second" was rejecting
+legitimate movement. The physical bound is on the *relative* rate: the width
+changes at `width × speed / distance`, so dividing by width leaves `speed /
+distance`, independent of how large the face is on screen.
+
+    width 300 px → 3.0 /s allowed → blocked at 1 m/s inside 0.33 m
+    width 600 px → 1.5 /s allowed → blocked at 1 m/s inside 0.67 m
+
+Stricter the closer the subject, which is backwards. The user's report was
+"it sticks when the face gets close, though the camera can focus nearer" — every
+frame was being discarded, so focus froze. With a relative gate (6 /s), face
+width reached 1093 px and focus reached 11817, on a travel that ends at 14296.
+
+Detection glitches remain easy to separate: a measured 134→290 px jump in one
+frame is 35 /s, while the 90th percentile of real movement is 1.3–2.1 /s.
+
+---
+
+## What the camera does that cannot be worked around
+
+**Live view is 30 fps regardless of the shooting frame rate.** Switching to 60p
+changed nothing (29.8/s either way), and the camera refused the 1/120 shutter
+that would have kept a 180° angle.
+
+**Pipeline latency is 135 ms** (n=5, range 74–270, the spread being frame
+quantisation) — not the 195 ms the code assumed.
+
+**Writing focus withholds about seven frames.** Frame capture spacing jumps from
+39 ms to 235–239 ms whenever focus is being driven. It is not congestion:
+
+| Command rate | Stalls/s | Blackout |
+|---|---|---|
+| 0/s | 0.00 | 0% |
+| 2/s | 0.44 | 10.4% |
+| 5/s | 0.56 | 33.2% |
+| 30/s | 0.28 | 7.6% |
+
+Sparse writing is no better — slightly worse. A single write takes 28.6 ms, and
+the queue already coalesces superseded positions. The maximum gap is 235–239 ms
+under every condition, and one frame is 33.4 ms: exactly seven. Congestion varies
+with load; a constant does not.
+
+Frames are delayed, not dropped, so the cost is a 230 ms blackout — at 500
+units/s of subject motion, 115 units unobserved, more than a depth of field.
+**Focus control switches off its own feedback.** Nothing on our side changes it;
+what changes is whether the consumer drops stale frames or queues them.
+
+---
+
+## How to know whether a change helped
+
+Every wrong conclusion in this project came from measuring the wrong thing.
+
+**`target − position` is not focus quality.** It only proves the lens went where
+it was told. With an extrapolated lens model it reported RMS 219 at close range
+while the blur metric showed 0.166 against 0.345 — badly out of focus. Focus
+quality is the blur metric, nothing else.
+
+**Sharpness from two different takes cannot be compared.** Different movement,
+light, background. That comparison said the self-learned model was worse, so it
+was reverted; an interleaved test then showed it was 9.1% *better*. Use
+`follow.py --ab`, which switches models every 5 seconds inside one run so both
+face the same movement.
+
+**Residuals against the points the model was fitted to are not validation.** That
+is internal consistency, and it reported RMS 55 for a model that lost the A/B.
+
+**Do not filter output when checking whether something worked.** A grep for three
+expected strings hid a traceback; a crash on the first frame was read as "the
+feature did not trigger", and 100 seconds of a person walking were wasted.
+
+**Offline replay is the way to tune.** Recorded face widths are independent of
+what focus did, so a controller can be re-run against them. It predicted RMS 277
+where the camera measured 298. Two traps, both hit: the ground truth must be
+shifted forward by the pipeline latency (otherwise it rewards *not* compensating
+for latency), and the log must carry full-precision timestamps (0.1 s resolution
+squeezed samples into 100 ms bins, emptied the predictor's window, and produced a
+third false conclusion).
+
+---
+
 ## Not yet measured
 
 - Low-contrast subjects have a shallower slope, so the required move grows.
