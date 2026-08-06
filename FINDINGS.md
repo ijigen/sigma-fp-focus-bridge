@@ -1864,3 +1864,27 @@ depth exists, but ±10–20% is roughly ten times coarser than the depth of fiel
 so it can replace the search stage and not the measurement stage) and a defocus
 estimator trained on self-labelled data, which the rig can generate — drive to a
 known offset from a known peak and save the patch.
+
+### Why a human can answer the question and the pixels cannot
+
+The operator, watching the same live view, can say "that's in focus" from a
+single glance — no back-and-forth required. The reason is not a better metric.
+It is that they know what the object *should* look like: that is printed text,
+and printed text has crisp edges when it is sharp.
+
+That knowledge is exactly the missing `S₀`. So the correct statement is not
+"absolute sharpness is unknowable" but:
+
+**Absolute sharpness cannot be recovered from the pixels alone, but it can be
+recovered from knowing what the subject is.**
+
+This reframes the learned-model route into a far more natural problem. Not "learn
+to estimate defocus", which is a physical quantity the network must infer
+indirectly, but "learn what this kind of thing looks like when it is sharp" —
+text, skin, fabric, foliage each have their own signature. That is what the
+operator is doing.
+
+The face tracker already relies on the same principle from the other side: it
+recovers distance from face *width*, which works only because the size of a human
+face is known in advance. The same prior applied to sharpness rather than size
+would remove the search entirely.
