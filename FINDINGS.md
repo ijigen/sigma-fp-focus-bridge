@@ -1888,3 +1888,43 @@ The face tracker already relies on the same principle from the other side: it
 recovers distance from face *width*, which works only because the size of a human
 face is known in advance. The same prior applied to sharpness rather than size
 would remove the search entirely.
+
+### Blur radius in pixels is the absolute scale, and it needs no model
+
+The re-blur estimator (Zhuo & Sim): blur the image again by a known σr and compare
+gradient magnitudes on the strongest edges.
+
+```
+R = |∇I| / |∇(I ⊛ G_σr)| = √((σ² + σr²) / σ²)     ⇒     σ = σr / √(R² − 1)
+```
+
+Numerator and denominator are both proportional to edge contrast, so it cancels —
+which is exactly the property every other candidate lacked. Measured on two
+subjects, each at its own focus:
+
+```
+                     at focus     ±400        ±800
+bottle fine print      0.54    1.04 / 1.25  1.34 / 1.30
+bottle edge            0.47    0.76 / 0.83  1.49 / 1.31
+```
+
+**0.54 against 0.47 — 15% apart**, where the same two boxes gave 5× for Tenengrad
+and 2.9× for the two-band ratio. The premise behind wanting a trained model holds,
+and fifteen lines of code deliver it; no model, no training, no conversion.
+
+Two limits:
+
+- **It only works near focus.** Beyond about ±800 units σ saturates around 1.3–1.6,
+  because the re-blur ratio approaches 1 once the image is already smooth. It
+  cannot drive a search.
+- **Small dynamic range**: 0.54 → 1.4 is 2.6×, where Tenengrad moves 100× over the
+  same span. σ is the worse discriminator and the better absolute scale.
+
+So the two are complementary, and the division of labour is clear: search and
+refine with Tenengrad, then ask σ whether the result counts as focused. That also
+supplies the stopping condition the searches never had — `σ < 0.6` and you are
+done, with no extra pass needed to confirm.
+
+Two boxes on one object is not a cross-subject test. Skin, fabric and foliage
+have very different spectra and should be measured before this is treated as
+settled.
