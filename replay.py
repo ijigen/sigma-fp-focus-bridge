@@ -1,158 +1,178 @@
-"""拿錄下來的真實移動，離線重跑控制器 —— 調參不必再請人在鏡頭前走。
+"""拿錄下來的真實移動，離線重跑跟焦迴路 —— 調參不必再請人在鏡頭前走。
 
 為什麼需要：每次改一個參數就要人走 45 秒，而每次走法都不一樣。實測連續三次
-比較都得到「RMS 308 → 295 → ?」這種分不出訊號的結果，因為兩次量的不是同一
-件事。改到後來根本不知道是變好還是變壞。
+比較得到「RMS 308 → 295 → ?」這種分不出訊號的結果。這個專案曾經因為跨場次
+比較，把一個實際上好 9.1% 的模型還原掉。
 
-能離線重跑，是因為**臉寬不受對焦影響**（見 FINDINGS：從無限遠到近端都偵測
-得到，寬度不隨失焦改變）。所以錄下來的臉寬序列是控制器動不到的真值，可以
-餵給任何一組參數重跑，得到可比較的數字。
+    .venv/bin/python capture.py track --seconds 60 --name walk
+    .venv/bin/python enrich.py data/walk
+    .venv/bin/python replay.py data/walk                  # 距離座標 vs 位置座標
+    .venv/bin/python replay.py data/walk --sweep lead
 
-不能離線重跑的：散景修偏差。那需要在**當時那個位置**拍到的畫面，換了控制器
-就換了位置，畫面也就不存在了。所以這裡評的是控制的那一半 —— 而速度正是住
-在那一半。
+## 它跑的是真正的迴圈
 
-    ../.venv/bin/python follow.py --seconds 90 --log /tmp/take1.jsonl
-    ../.venv/bin/python replay.py /tmp/take1.jsonl --sweep lead
+`focus/loop.py` 的 `run()`，不是複製品。舊版的 replay 自己抄了一份控制邏輯，
+於是重放可能說「好」而正式版做的是別的事。這裡只換掉三個注入的東西：
+
+    影格   RecordedFrames   ← 而不是相機
+    驅動   SimDriver        ← 而不是馬達
+    觀測   讀附加檔          ← 而不是跑偵測器
+
+## 能重放什麼、不能重放什麼
+
+能，是因為**視角大小不受對焦影響**（實測從無限遠到近端都偵測得到，寬度不隨
+失焦改變）。
+
+不能：**任何需要畫面回應指令的東西**。重放時鏡頭不會真的動，畫面永遠是錄的
+時候那些。掃描、找峰、銳利度指標都重放不了 —— 那要 `capture.py sweep`。
+
+**這裡評的是「鏡頭有沒有去到幾何說的地方」，不是「畫面清不清楚」。**
+混淆這兩者是這個專案最常犯的錯（CLAUDE.md 第一條規矩）。
+
+## 分數
+
+依 DESIGN 第十三節，不用「景深內比例」——十分鐘的 take 抽風 0.5 秒只讓那個
+數字從 92.0% 變成 91.9%，看不見你最在乎的事。改用兩個：
+
+    總行程    鏡頭走了多遠，量化成景深的格子。同一段素材上主體要求的部分
+              兩版完全相同，會自己抵消 —— 多出來的就是抽風和抖動
+    失焦深度  中位數，以景深為單位。不是「內或外」
+
+兩個要一起看，因為它們是代價和收益。
 """
+from __future__ import annotations
+
 import argparse
-import json
+import pathlib
 import sys
 
 import numpy as np
 
-import lens
-import predict
-from client import request
+from focus import loop as loop_mod
+from focus import predict as predict_mod
+from focus.model import DOF, Model
+from focus.record import Reader
+from focus.sources import RecordedFrames, SimDriver
 
-def load(path):
-    """讀 follow.py --log 寫的 JSONL：(時間, 原始臉寬)。
 
-    刻意不吃印出來的文字。那裡的時間戳只有 0.1 秒解析度，重放時樣本會被
-    擠成每 0.1 秒一筆，預測器的視窗裝不滿而整個失效 —— 於是量出「前瞻沒有
-    作用」，而那是假的。用平滑前的 width_raw：平滑本身是被評估的對象之一，
-    不能先套在資料上。
+def open_recording(path, side="cues"):
+    r = Reader(path)
+    try:
+        _, rows = r.side(side)
+    except FileNotFoundError as e:
+        raise SystemExit(f"{e}\n先跑：.venv/bin/python enrich.py {path}")
+    return r, rows
+
+
+def build_model(rec, scale=None):
+    """鏡頭曲線 + 主體尺度。
+
+    尺度沒學過就用預設值（見 model.default_scale）。**兩個設定共用同一個 k**，
+    所以 A/B 仍然成立；絕對分數會偏，相對比較不受影響。
     """
+    lo, hi = rec.meta["focus_range"]
+    focal = float(rec.meta.get("lens_mm") or 28.0)
+    home = pathlib.Path.home() / ".sigma_fp_focus" / f"curve_{focal:.0f}mm.json"
+    m = Model(lo, hi, focal, home)
+    if not m.ready:
+        raise SystemExit(f"{home} 沒有學好的鏡頭曲線 —— 重放需要它才能"
+                         f"把大小換算成位置")
+    how = "存檔" if m.scale_learned else "預設"
+    if scale is not None:
+        m.scale, how = float(scale), "指定"
+    return m, how
+
+
+def replay(rec, rows, model, **kw):
+    """跑一次，回傳每幀的 Decision。**這裡呼叫的是正式的迴圈。**"""
+    frames = RecordedFrames(rec)
+    start = next((f["pos"] for f in rec.frames if f.get("pos")),
+                 (model.lo + model.hi) / 2)
+    driver = SimDriver(start)
     out = []
-    for line in open(path):
-        line = line.strip()
-        if not line:
-            continue
-        d = json.loads(line)
-        if d.get("skip"):          # 被擋掉的幀只記錄，不進控制器
-            continue
-        out.append((d["t"], d["width_raw"]))
-    if not out:
-        raise SystemExit(f"{path} 裡沒有資料")
-    return np.array(out)
+    loop_mod.run(frames, lambda f: rows[f.i] or {}, driver, model,
+                 on_decide=out.append, **kw)
+    return out, driver
 
 
-def simulate(t, target, *, lead_s, window_s, smoothing, max_slew, deadband,
-             rate_hz=60.0):
-    """把目標序列餵給控制器，回傳每個時刻的實際位置。
+def score(decisions, image_age_s=predict_mod.IMAGE_AGE_S):
+    """DESIGN 第十三節的兩個數字，加上 RMS 當參考。
 
-    運動模型照 client.Motion：以 rate_hz 逼近目標，每步不超過 max_slew·dt。
-    """
-    pred = predict.Predictor(window_s=window_s, lead_s=lead_s)
-    smoothed = None
-    pos = float(target[0])
-    out = np.empty_like(target)
-    want = pos
-    step = 1.0 / rate_hz
-    next_motion = t[0]
-    for i, (ti, tgt) in enumerate(zip(t, target)):
-        smoothed = tgt if smoothed is None else (
-            smoothing * smoothed + (1 - smoothing) * tgt)
-        w = pred.predict(ti, smoothed)
-        if abs(w - pos) > deadband:
-            want = w
-        # 追到這一幀為止的馬達運動
-        while next_motion < ti:
-            d = want - pos
-            pos += float(np.clip(d, -max_slew * step, max_slew * step))
-            next_motion += step
-        out[i] = pos
-    return out
-
-
-def score(t, target, pos, dof_half, pipeline_s):
-    """評分用的真值要往前移一個管線延遲。
-
-    錄到的臉寬反映的是 pipeline_s 之前的世界，所以「時刻 t 該對在哪」等於
-    目標序列在 t + pipeline_s 的值。控制器看到的仍然是延遲的版本 —— 那才是
-    它實際的處境。
+    **真值要往前移一個影像年齡。** 錄到的大小反映的是 image_age 之前的世界，
+    所以「時刻 t 該對在哪」等於幾何序列在 t + image_age 的值。控制器看到的
+    仍然是延遲的版本 —— 那才是它實際的處境。
 
     少了這一步，重放會獎勵「不要補延遲」，而那正好是錯的結論：第一版就這樣
     告訴我前瞻 0 最好。
     """
-    truth = np.interp(t + pipeline_s, t, target)
-    err = truth - pos
-    keep = t > t[0] + 0.25 * (t[-1] - t[0])      # 開頭的收斂不算
-    e = err[keep]
-    return {"rms": float(np.sqrt((e ** 2).mean())),
-            "dof": float((np.abs(e) <= dof_half).mean() * 100),
-            "max": float(np.abs(e).max())}
+    d = [x for x in decisions if x.geom is not None and x.pos is not None]
+    if len(d) < 20:
+        raise SystemExit(f"只有 {len(d)} 幀算得出幾何 —— 這段素材不適合重放")
+    t = np.array([x.t for x in d])
+    geom = np.array([x.geom for x in d])
+    pos = np.array([x.pos for x in d])
+    truth = np.interp(t + image_age_s, t, geom)
+    keep = t > t[0] + 0.25 * (t[-1] - t[0])          # 開頭的收斂不算
+    e = (truth - pos)[keep]
+    # 總行程：量化成景深的格子再數跨了幾格。小於一個景深的移動看不見，所以
+    # 不算 —— 不量化的話主體靜止時的抖動（實測中位 21 單位）會淹掉訊號。
+    cells = np.round(pos[keep] / DOF)
+    return {"n": len(d), "travel": float(np.abs(np.diff(cells)).sum()),
+            "miss": float(np.median(np.abs(e)) / DOF),
+            "miss90": float(np.percentile(np.abs(e), 90) / DOF),
+            "rms": float(np.sqrt((e ** 2).mean()))}
+
+
+HEAD = f"{'設定':<20}{'幀':>7}{'總行程':>10}{'失焦中位':>11}{'失焦90%':>11}{'RMS':>9}"
+
+
+def _row(label, s):
+    return (f"{label:<22}{s['n']:>6}{s['travel']:>9.0f}{s['miss']:>10.2f}"
+            f"{s['miss90']:>10.2f}{s['rms']:>9.0f}")
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("log")
-    ap.add_argument("--sweep", choices=["lead", "smoothing", "slew", "window"])
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("recording")
+    ap.add_argument("--cues", default="cues", help="用哪個附加檔")
+    ap.add_argument("--scale", type=float, help="主體尺度 k，蓋過存檔的")
+    ap.add_argument("--sweep", choices=["deadband"])
+    ap.add_argument("--coords", choices=["distance", "position"])
     args = ap.parse_args()
 
-    st = request("GET", "/api/status")
-    prof = lens.load(st)
-    if prof is None:
-        raise SystemExit("這顆鏡頭還沒學過 —— 先用 follow.py 正常跑一分鐘，"
-                         "它會自己學好")
-    lo, hi = st["focus_range"]
+    rec, rows = open_recording(args.recording, args.cues)
+    model, how = build_model(rec, args.scale)
 
-    data = load(args.log)
-    # 時間戳只印到 0.1 秒，同一刻會有好幾筆 —— 內插和梯度都需要嚴格遞增
-    t, width = data[:, 0], data[:, 1]
-    keep = np.concatenate([[True], np.diff(t) > 1e-6])
-    t, width = t[keep], width[keep]
-    target = np.array([lens.position_for_width(w, prof["p"], prof["q"],
-                                               prof["inf_pos"], lo, hi)
-                       for w in width])
+    print(f"{args.recording}   {len(rec.frames)} 幀 / "
+          f"{rec.frames[-1]['t']-rec.frames[0]['t']:.0f} 秒")
+    print(f"主體尺度 k = {model.scale:.0f}（{how}）"
+          + ("" if how == "存檔" else " —— 絕對分數會偏，相對比較不受影響"))
+    print(f"景深 {DOF:.0f} 單位\n")
 
-    # 景深半寬，用這段資料的中位位置算（f/1.4）
-    f_number = float(request("GET", "/api/settings")["settings"].get("aperture") or 1.4)
-    focal = float((st.get("camera_status") or {}).get("lens_focal_mm") or 28.0)
-    x = np.median(target) - prof["inf_pos"]
-    grad = prof["p"] + 2 * prof["q"] * x
-    dof_half = lens.tolerance_px(0.15, 1620, f_number, focal) / max(grad, 1e-9)
-
-    print(f"{args.log}：{len(t)} 幀 / {t[-1]-t[0]:.0f} 秒   "
-          f"目標速度中位數 {np.median(np.abs(np.gradient(target, t))):.0f}/秒")
-    print(f"景深半寬 {dof_half:.0f} 單位（f/{f_number}，{focal:.0f}mm）\n")
-
-    base = dict(lead_s=predict.LEAD_S, window_s=predict.WINDOW_S,
-                smoothing=0.35, max_slew=2500.0, deadband=12.0)
-
-    pipeline_s = 0.135          # 實測，見 follow.PIPELINE_MS
     if not args.sweep:
-        r = score(t, target, simulate(t, target, **base), dof_half, pipeline_s)
-        print(f"目前參數：RMS {r['rms']:.0f}   景深內 {r['dof']:.0f}%   "
-              f"最大 {r['max']:.0f}")
+        modes = [args.coords] if args.coords else ["distance", "position"]
+        print(HEAD)
+        print("─" * 65)
+        got = {}
+        for m in modes:
+            ds, _ = replay(rec, rows, model, coords=m)
+            got[m] = score(ds)
+            print(_row("距離座標" if m == "distance" else "位置座標（舊）",
+                       got[m]))
+        if len(modes) == 2:
+            d, p = got["distance"], got["position"]
+            print(f"\n距離座標：總行程 {d['travel']/max(p['travel'],1e-9):.2f}×，"
+                  f"失焦中位 {d['miss']:.2f} 對 {p['miss']:.2f} 個景深")
+            print("（兩個都要低才算無爭議的進步；一個低一個高就是取捨，由人判斷）")
         return 0
 
-    grids = {"lead": ("lead_s", [0.0, 0.06, 0.12, 0.18, 0.24, 0.30, 0.40]),
-             "smoothing": ("smoothing", [0.0, 0.2, 0.35, 0.5, 0.7, 0.85]),
-             "slew": ("max_slew", [400, 800, 1500, 2500, 5000, 10000]),
-             "window": ("window_s", [0.15, 0.25, 0.35, 0.45, 0.7, 1.0])}
-    key, values = grids[args.sweep]
-    print(f"{key:>12} {'RMS':>7} {'景深內':>8} {'最大':>7}")
-    best = None
-    for v in values:
-        r = score(t, target, simulate(t, target, **{**base, key: v}),
-                  dof_half, pipeline_s)
-        mark = ""
-        if best is None or r["rms"] < best[1]["rms"]:
-            best = (v, r)
-        print(f"{v:>12} {r['rms']:7.0f} {r['dof']:7.0f}% {r['max']:7.0f}{mark}")
-    print(f"\n最好：{key} = {best[0]}   RMS {best[1]['rms']:.0f}   "
-          f"景深內 {best[1]['dof']:.0f}%")
+    for m in ([args.coords] if args.coords else ["distance", "position"]):
+        print(f"\n{'距離座標' if m == 'distance' else '位置座標（舊）'}")
+        print(HEAD)
+        print("─" * 65)
+        for v in (0, 6, 12, 24, 48):
+            ds, _ = replay(rec, rows, model, coords=m, deadband=v)
+            print(_row(f"deadband={v}", score(ds)))
     return 0
 
 
