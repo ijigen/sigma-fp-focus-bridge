@@ -1928,3 +1928,43 @@ done, with no extra pass needed to confirm.
 Two boxes on one object is not a cross-subject test. Skin, fabric and foliage
 have very different spectra and should be measured before this is treated as
 settled.
+
+#### Correction: two boxes on one bottle was not a cross-subject test
+
+The 15% agreement above came from two boxes on the same object. Repeating with
+nine boxes spread across the frame — five distinct focus positions, so five
+genuinely different depths and textures — gives a weaker result. Each box at its
+*own* focus:
+
+```
+box (frame fraction)   own focus    σ there   Tenengrad   contrast
+0.20,0.28                 4731        0.45      0.0445        570
+0.50,0.28                10206        0.61      0.0601        539
+0.80,0.28                 6416        0.78      0.0074         75
+0.20,0.50                 4731        0.61      0.0151        126
+0.50,0.50                10206        0.53      0.1084       1160
+0.80,0.50                 7258        0.97      0.0021         21
+0.20,0.72                 7258        0.48      0.0043         47
+0.50,0.72                10206        0.49      0.0378        161
+0.80,0.72                 5574        0.66      0.0546        199
+
+σ spans 0.45–0.97 — a factor of 2.16, not 1.15
+```
+
+Tenengrad over the same nine is 0.0021 to 0.1084, a factor of 52. So σ is about
+24× more scene-independent, and still **not an absolute threshold**: telling
+"focused" from "slightly off" needs finer resolution than a factor of two.
+
+Worse, the earlier scan shows the bottle-edge box reading σ = 0.50 at 300 units
+off its own peak against 0.47 at the peak. For that subject the measure does not
+discriminate at all over the range that matters.
+
+The two largest σ values belong to the two lowest-contrast boxes (spans 21 and
+75), so part of the spread is the estimator degrading where there is little
+texture. Restricted to the six boxes with contrast ≥ 100 the spread is 0.45–0.66,
+a factor of 1.47 — but requiring adequate texture is exactly the scene dependence
+the measure was supposed to remove.
+
+**Verdict: the best absolute-ish measure found, and still not good enough to
+answer "am I in focus" on its own.** The honest position remains that comparison
+works and absolute judgement does not.
