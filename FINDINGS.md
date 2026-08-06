@@ -1829,3 +1829,38 @@ full-scale   10215 / 10228 / 10196 / 10205      worst error 26   spread 32
 ```
 
 Same 1.6 s. Worst error halved and the spread cut to a third.
+
+## There is no way to ask "is this sharp?" — only "is this sharper than that?"
+
+Sharpness factorises into `S = S₀ × f(defocus)`, and `S₀` — how much detail the
+scene contains — is unknowable from the image. A low-contrast subject in perfect
+focus can score below a high-contrast subject badly out of focus. So a single
+frame cannot answer "am I in focus", and every method here is a way of asking the
+comparative question efficiently.
+
+Three candidates for an absolute measure were tested and none survived:
+
+```
+Tenengrad (ours)      no absolute scale by construction
+two-band ratio        peak ratio 0.364 vs 1.065 on two boxes in the same frame
+VNImageBlurScore      0.032–0.065 noise across the whole in-focus region, while
+                      Tenengrad moved 0.021 → 0.109 → 0.004 over the same span;
+                      and 0.5 means "in focus" on one box, "hopeless" on another
+```
+
+Apple's blur score is a photo-culling tool ("was this snapshot ruined"), not a
+focus metric. Inference is 7.3 ms, which is affordable — it simply does not
+resolve what we need.
+
+**Edge width remains untested, not refuted.** Measuring the physical width of an
+edge transition in pixels would be absolute — a focused edge is 1–2 px whatever
+its contrast. The attempt here returned ~30 px inside a 73 px box, and ran
+backwards on one of the two boxes, so the estimator was wrong; the idea was never
+actually tested. Worth doing properly: fit the 10–90% rise distance across the
+strongest edge, rather than the ad-hoc `Σ|∇| / (peak·√n)` used here.
+
+The remaining routes to an absolute answer are a monocular depth model (metric
+depth exists, but ±10–20% is roughly ten times coarser than the depth of field,
+so it can replace the search stage and not the measurement stage) and a defocus
+estimator trained on self-labelled data, which the rig can generate — drive to a
+known offset from a known peak and save the patch.
