@@ -1968,3 +1968,38 @@ the measure was supposed to remove.
 **Verdict: the best absolute-ish measure found, and still not good enough to
 answer "am I in focus" on its own.** The honest position remains that comparison
 works and absolute judgement does not.
+
+## The depth model runs here, and the data we have cannot test it
+
+`apple/coreml-depth-anything-v2-small` (48 MB) loads through CoreML with no
+PyTorch and no conversion, and takes **87 ms** per frame — affordable for a
+one-shot focus decision, not for every frame.
+
+Output is a 518×392 depth map in **float16**, values 0.107–1.000. (Reading it as
+float32 gives 0.000–0.008 with NaNs and looks like a broken model rather than a
+broken reader.)
+
+Tested against `data/rectest`, where each of twelve boxes has its own focus
+position measured from the recording itself:
+
+```
+box            measured focus    model depth
+0.40,0.50            6217           0.299
+0.60,0.25            6352           0.198
+0.85,0.75            6352           0.353   ← same focus, depth differs by 0.155
+0.15,0.25            6399           0.694
+0.15,0.50            6399           0.617
+0.15,0.75            6399           0.663
+0.40,0.25            7176           0.272
+0.60,0.50            7894           0.271   ← focus differs by 1700, depth equal
+
+correlation −0.404
+```
+
+**This is not evidence against the model.** The whole scene spans 1677 units of
+focus — 4.5 depths of field. `data/rectest` is a room where everything is at
+roughly one distance, so there is nothing for a depth estimator to order.
+
+Testing it properly needs a recording with objects at genuinely different
+distances — something near and something far in the same frame, focus positions
+thousands of units apart. None of the existing recordings has that.
