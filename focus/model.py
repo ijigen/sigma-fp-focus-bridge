@@ -83,14 +83,30 @@ import numpy as np
 #: 版號一動，`methods.py` 就會列出 FINDINGS 裡引用到它的每一條結論，
 #: 那些結論全部要重測。**這是唯一能自動偵測「結論的地基動了」的機制。**
 METHODS = {
-    "鏡頭曲線": (1, "位置 = a·屈光度² + b·屈光度 + c，需要距離"),
-    "自學曲線": (1, "位置 = A·大小² + B·大小 + C，MIN_PAIRS=4，不需要距離"),
+    "鏡頭曲線": (2, "位置 ↔ 屈光度；**次數看跨度決定**（v1 一律二次）"),
+    "自學曲線": (2, "位置 ↔ 大小；**次數看跨度決定**（v1 一律二次）"),
 }
 
-#: 至少要幾組配對才敢擬。二次式三個係數，三組是下限，四組才有餘裕。
-MIN_PAIRS = 4
-#: 配對的屈光度要跨過這個比例才算範圍夠。擠在一起的話二次項是雜訊。
-MIN_SPREAD = 1.8
+#: 至少要幾組配對才敢擬 —— **線性用的**。兩個係數，三組才有一個自由度。
+MIN_PAIRS = 3
+#: 跨度低於這個就完全不擬。連斜率都會是雜訊。
+MIN_SPREAD = 1.5
+
+#: **准用二次式的門檻。** 跨度不夠時二次項描不出彎度，只會去描雜訊。
+#:
+#: 實測（留一驗證，單位是對焦編碼器單位）：
+#:
+#:     跨度   點數        線性          二次
+#:     1.4×    4      198（最壞）   **8357（57.6 個景深）**
+#:     2.9×    4      406           647
+#:     3.2×    4       53           167
+#:     7.1×    5      —             117   ← 屈光度那條，二次在這裡明顯贏
+#:                                        （樣本內 RMS 27 對線性的 439）
+#:
+#: **四份資料裡線性全贏，而跨度越小二次輸越慘。** 已知 3.2× 還不夠；7.1× 夠。
+#: 中間沒有量過，所以門檻訂在靠近已知會贏的那一端 —— **寧可少一個係數，
+#: 也不要多一個描雜訊的**。
+QUAD_MIN_SPREAD, QUAD_MIN_PAIRS = 5.0, 5
 #: 擬合殘差超過這麼多單位就不接受 —— 大約一個景深。
 MAX_RMS = 150.0
 #: 景深半寬。實測整段行程幾乎常數（位置對屈光度接近線性，而景深在屈光度上
@@ -118,6 +134,28 @@ def default_scale(focal_mm, frame_px=1620.0, object_m=HEAD_M):
     假設 14 cm 而實際 15.2 cm（差 8%）造成 120 單位偏差。
     """
     return frame_px * focal_mm / SENSOR_MM * object_m
+
+
+def _fit_poly(s, y):
+    """擬合，**次數由跨度和點數決定**。回傳 (係數, RMS) 或 None。
+
+    見 `QUAD_MIN_SPREAD` 的實測表：二次式在跨度不夠時是在描雜訊。
+    線性只是二次式的 `a → 0`，所以這不是「分類」，是**不去估一個估不出來的
+    係數** —— 資料夠好的時候二次會自己被啟用。
+    """
+    if len(s) < MIN_PAIRS:
+        return None
+    spread = s.max() / max(s.min(), 1e-6)
+    if spread < MIN_SPREAD:
+        return None
+    deg = 2 if (spread >= QUAD_MIN_SPREAD and len(s) >= QUAD_MIN_PAIRS) else 1
+    coef = np.polyfit(s, y, deg)
+    if deg == 1:                    # 補一個 0 的二次項，下游一律用 polyval
+        coef = np.r_[0.0, coef]
+    rms = float(np.sqrt(((y - np.polyval(coef, s)) ** 2).mean()))
+    if not np.all(np.isfinite(coef)) or rms > MAX_RMS:
+        return None
+    return coef, rms
 
 
 class Model:
@@ -245,17 +283,11 @@ class Model:
         return ok
 
     def _fit_size(self):
-        if len(self.pairs_size) < MIN_PAIRS:
+        got = _fit_poly(np.array([p[0] for p in self.pairs_size]),
+                        np.array([p[1] for p in self.pairs_size]))
+        if got is None:
             return False
-        s = np.array([p[0] for p in self.pairs_size])
-        y = np.array([p[1] for p in self.pairs_size])
-        if s.max() / max(s.min(), 1e-6) < MIN_SPREAD:
-            return False                # 跨度不夠，二次項會是雜訊
-        coef = np.polyfit(s, y, 2)
-        rms = float(np.sqrt(((y - np.polyval(coef, s)) ** 2).mean()))
-        if not np.all(np.isfinite(coef)) or rms > MAX_RMS:
-            return False
-        self.coef_size, self.rms_size = coef, rms
+        self.coef_size, self.rms_size = got
         self._save()
         return True
 
@@ -273,17 +305,11 @@ class Model:
         return self._fit()
 
     def _fit(self):
-        if len(self.pairs) < MIN_PAIRS:
+        got = _fit_poly(np.array([p[0] for p in self.pairs]),
+                        np.array([p[1] for p in self.pairs]))
+        if got is None:
             return False
-        s = np.array([p[0] for p in self.pairs])
-        y = np.array([p[1] for p in self.pairs])
-        if s.max() / max(s.min(), 1e-6) < MIN_SPREAD:
-            return False                # 跨度不夠，二次項會是雜訊
-        coef = np.polyfit(s, y, 2)
-        rms = float(np.sqrt(((y - np.polyval(coef, s)) ** 2).mean()))
-        if not np.all(np.isfinite(coef)) or rms > MAX_RMS:
-            return False
-        self.coef, self.rms = coef, rms
+        self.coef, self.rms = got
         self._save()
         return True
 
