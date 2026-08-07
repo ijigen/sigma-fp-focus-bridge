@@ -1,6 +1,7 @@
-"""在錄好的掃描資料上比較銳利度算子。**完全離線，不動馬達。**
+"""在錄好的素材上做離線量測。**完全離線，不動馬達。**
 
-    .venv/bin/python measure.py sharpness data/still data/dark
+    .venv/bin/python measure.py sharpness data/still data/dark    # 比較算子
+    .venv/bin/python measure.py geometry  data/rectest data/t3    # 幾何的真實誤差
 
 ## 三個指標，兩個不需要真值
 
@@ -26,7 +27,7 @@ import sys
 import numpy as np
 
 from focus.record import Reader
-from focus.sharpness import OPERATORS, gray
+from focus.sharpness import DEFAULT, OPERATORS, gray
 
 
 def curve(r, rows, op, box=None):
@@ -119,12 +120,122 @@ def run(paths):
               if box else "")
 
 
+#: 頂點要離造訪範圍的兩端至少這麼遠（佔範圍的比例），才算「峰被框住了」。
+#:
+#: **不加這道檢查，量到的是模型自己。** 鏡頭走過的範圍是模型指揮的，所以模型
+#: 偏到哪裡、樣本就集中在哪裡；頂點落在邊緣時，擬合只是把它拉回樣本的重心。
+VERTEX_MARGIN = 0.15
+#: 一個尺寸區間至少要有這麼多幀。
+MIN_FRAMES = 25
+#: 景深半寬。
+DOF = 145.0
+
+
+def vertices(path, nbins=10):
+    """從**跟焦**素材反推 (臉寬, 真實對焦位置)。回傳落在範圍內部的那些。
+
+    真值哪裡來：**跟焦滯後讓每個臉寬都被在一段位置範圍內造訪過，那段裡最銳利
+    的位置就是答案**（見 FINDINGS〈位置↔距離屬於鏡頭〉）。掃描確認的配對太少
+    （四份跟焦素材加起來只有六次掃描，其中一次還是中毒的），這是唯一夠用的
+    真值來源。
+
+    **兩個陷阱，都擋掉了：**
+
+    - 頂點在邊緣的區間不算 —— 見 `VERTEX_MARGIN`
+    - 信心 <0.75 的臉寬不算 —— 見 FINDINGS〈一糊一糊是偵測失敗〉
+    """
+    r = Reader(path)
+    _, rows = r.side("cues")
+    rec = []
+    for x, ro in zip(r.frames, rows):
+        fa = (ro or {}).get("face")
+        if not (fa and fa.get("box") and x.get("pos") is not None):
+            continue
+        if fa.get("conf", 0) < 0.75 or not fa.get("trusted", True):
+            continue
+        got = gray(r.jpeg(x), fa["box"])
+        if got:
+            rec.append((fa["size"], x["pos"], DEFAULT(*got)))
+    if not rec:
+        return []
+    sz = np.array([a for a, _, _ in rec])
+    po = np.array([b for _, b, _ in rec])
+    sh = np.array([c for _, _, c in rec])
+    edges = np.geomspace(sz.min(), sz.max() * 1.001, nbins + 1)
+    out = []
+    for i in range(nbins):
+        m = (sz >= edges[i]) & (sz < edges[i + 1])
+        if m.sum() < MIN_FRAMES:
+            continue
+        p, v = po[m], sh[m]
+        c = np.polyfit(p, v, 2)
+        if c[0] >= 0:                      # 開口向上 = 這個區間沒有峰
+            continue
+        vx = -c[1] / (2 * c[0])
+        lo, hi = p.min(), p.max()
+        pad = VERTEX_MARGIN * (hi - lo)
+        if not (lo + pad <= vx <= hi - pad):
+            continue
+        out.append((float(np.median(sz[m])), float(vx), int(m.sum()), float(hi - lo)))
+    return out
+
+
+def geometry(paths):
+    """幾何的**樣本外**誤差：用同一份的其他點擬，預測留掉的那一個。
+
+    **樣本內殘差不算數** —— 那是內部一致性，這個專案的第三條規矩。
+    """
+    got = {}
+    for path in paths:
+        vs = vertices(path)
+        got[path] = vs
+        print(f"\n{path}   {len(vs)} 個區間的頂點落在範圍內部")
+        for szm, vx, n, rng in vs:
+            print(f"   臉寬 {szm:6.0f}  位置 {vx:8.0f}  n={n:4}  造訪範圍 {rng:5.0f}")
+
+    print("\n── 每份內部的留一驗證 ─────────────────────────────────")
+    for path, vs in got.items():
+        if len(vs) < 3:
+            print(f"{path}: 點太少（{len(vs)}）"); continue
+        s = np.array([a for a, _, _, _ in vs]); y = np.array([b for _, b, _, _ in vs])
+        print(f"{path}   跨度 {s.max()/s.min():.1f}×")
+        for deg, nm in ((1, "線性"), (2, "二次")):
+            if len(vs) < deg + 2:
+                continue
+            e = []
+            for i in range(len(vs)):
+                m = np.ones(len(vs), bool); m[i] = False
+                e.append(np.polyval(np.polyfit(s[m], y[m], deg), s[i]) - y[i])
+            e = np.abs(e)
+            print(f"   {nm}：中位 {np.median(e):5.0f} 單位（{np.median(e)/DOF:.1f} 景深）"
+                  f"   最壞 {e.max():6.0f}（{e.max()/DOF:.1f}）")
+
+    print("\n── 跨錄影：拿一份擬、預測另一份（線性）──────────────")
+    for a, va in got.items():
+        for b, vb in got.items():
+            if a == b or len(va) < 2 or not vb:
+                continue
+            sa = np.array([x for x, _, _, _ in va]); ya = np.array([y for _, y, _, _ in va])
+            sb = np.array([x for x, _, _, _ in vb]); yb = np.array([y for _, y, _, _ in vb])
+            m = (sb >= sa.min()) & (sb <= sa.max())
+            if not m.any():
+                continue
+            e = np.abs(np.polyval(np.polyfit(sa, ya, 1), sb[m]) - yb[m])
+            print(f"   {a} → {b}：{m.sum()} 點，中位差 {np.median(e):4.0f} 單位"
+                  f"（{np.median(e)/DOF:.1f} 景深）")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="what", required=True)
-    s = sub.add_parser("sharpness", help="比較銳利度算子")
-    s.add_argument("paths", nargs="+")
+    for name, help_ in (("sharpness", "比較銳利度算子"),
+                        ("geometry", "幾何的樣本外誤差")):
+        s = sub.add_parser(name, help=help_)
+        s.add_argument("paths", nargs="+")
     args = ap.parse_args()
+    if args.what == "geometry":
+        return geometry(args.paths)
     run(args.paths)
     return 0
 
