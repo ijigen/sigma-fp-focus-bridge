@@ -55,6 +55,14 @@ from dataclasses import dataclass
 
 from .sweep import HALF, MIN_SPAN, RATE_FAST, RATE_SLOW, WIDEN
 
+#: 方法版號 —— **行為變了就 +1**。改名字、搬位置、重構都不算。
+#:
+#: 版號一動，`methods.py` 就會列出 FINDINGS 裡引用到它的每一條結論，
+#: 那些結論全部要重測。**這是唯一能自動偵測「結論的地基動了」的機制。**
+METHODS = {
+    "掃描預算": (1, "三個觸發：沒有模型／幾何指到行程盡頭／靜止但變糊"),
+}
+
 #: 兩次掃描至少隔這麼久。**這是節流，不是觸發。**
 EVERY_S = 3.0
 #: 掃描前要求主體已經靜止多久。

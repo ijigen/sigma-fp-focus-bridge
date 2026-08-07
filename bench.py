@@ -1,4 +1,4 @@
-"""把每一種對焦方法放在同一個場景上比，結果寫進 METHODS.md。
+"""把每一種對焦方法放在同一個場景上比，結果寫進 FINDINGS.md。
 
     .venv/bin/python bench.py                  全部方法，各兩輪
     .venv/bin/python bench.py --only staged     只跑一個
@@ -38,6 +38,14 @@ from cdaf import BOX_FRAC, centre_box
 from client import request
 from focus.sharpness import DEFAULT, gray
 from focus.sources import LensDriver, LiveFrames
+
+#: 方法版號 —— **行為變了就 +1**。改名字、搬位置、重構都不算。
+#:
+#: 版號一動，`methods.py` 就會列出 FINDINGS 裡引用到它的每一條結論，
+#: 那些結論全部要重測。**這是唯一能自動偵測「結論的地基動了」的機制。**
+METHODS = {
+    "真值": (1, "停下來每 40 單位、每格 5 幀取中位；前後各量一次防場景漂"),
+}
 
 #: 真值掃描的格距（單位）與半寬。
 TRUTH_STEP, TRUTH_HALF = 40.0, 700.0
