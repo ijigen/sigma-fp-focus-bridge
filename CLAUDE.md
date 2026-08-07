@@ -165,12 +165,8 @@ decide    decide-*.jsonl   某一版邏輯的決策
 
 ## 接下來
 
-0. **深度模型的程式還是丟的**（再模糊 σ 已經寫回來了，見
-   `focus.sharpness.blur_sigma`）。CoreML 載入器沒有 commit、48 MB 的模型檔
-   不在硬碟上、`requirements.txt` 也沒記 `pyobjc-framework-CoreML`。
-
-   **素材已經有了** —— `data/depth` 跨 17.8 個景深，15 格各自的真值都量出來了。
-   所以現在擋著的只剩程式。
+0. **丟掉的程式都寫回來了**（`focus.sharpness.blur_sigma`、`depth.py`），
+   兩條結論也都重驗過了。48 MB 的模型檔不進倉庫 —— 下載指令在 `depth.py` 檔頭。
 
 1. **兩個離線模擬，同一套工具、同一批資料**（七份分段掃描全在硬碟上，
    **不動鏡頭、不用主體、不用相機**）：
