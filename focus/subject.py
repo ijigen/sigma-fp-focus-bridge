@@ -54,8 +54,8 @@ import math
 #: 版號一動，`methods.py` 就會列出 FINDINGS 裡引用到它的每一條結論，
 #: 那些結論全部要重測。**這是唯一能自動偵測「結論的地基動了」的機制。**
 METHODS = {
-    "量測區域": (1, "眼睛優先（峰值位置較高的那隻），退回臉框"),
-    "臉寬": (1, "偵測器的臉框寬，信心 <0.75 不更新"),
+    "量測區域": (2, "眼睛優先；框也正規化到 1620 寬（v1 用影格原始像素）"),
+    "臉寬": (2, "**一律正規化到 1620 寬的座標**；v1 用影格原始像素"),
 }
 
 #: 偏好順序。前面的優先，而**參考線索是第一個 metric 線索** —— 比例都相對
@@ -141,6 +141,25 @@ LEAVE_OFFSET = 0.7
 TRAIL_S = 4.0
 
 
+#: 參考影格寬度。**所有尺寸和框座標都換算到這個寬度。**
+#:
+#: live view 的解析度不是固定的：實測**按下錄影的那一刻從 1620×911 掉到
+#: 640×360**。不正規化的話臉寬跟著掉 3.2 倍，幾何以為主體退後三倍，焦點衝到
+#: 遠端待著不回來 —— 而那只在錄影時發生，也就是唯一真正重要的時候。
+#:
+#: **真正不變的量是「佔畫面的比例」**（`size / frame_w`）；乘上 REF_W 只是換個
+#: 單位。**1620 不是對 live view 的假設，是校正當時用的單位** —— 存檔裡那四組
+#: 配對（172/262/390/549 px）就是在 1620 下量的，所以用它才不會讓曲線作廢。
+#:
+#: 兩件實測支持這個做法：
+#:
+#:     視角沒變     把 1620 那張縮到 640 去對，最佳縮放 1.00×（相關 0.824），
+#:                 兩側掉得很快 —— 是純縮圖，不是裁切
+#:     偏差只有 4%  同一張圖跑兩種解析度，640 量到的臉佔畫面比例是 1620 的
+#:                 0.963 倍（n=4）。在 240px 的臉上約 95 單位、0.65 個景深
+REF_W = 1620.0
+
+
 def from_cue(o):
     """`cues.Observation` → 附加檔的 dict。
 
@@ -157,9 +176,27 @@ def from_cue(o):
     for k in ("yaw", "pitch", "roll", "quality"):
         if b.get(k) is not None:
             box[k] = round(float(b[k]), 3)
-    out = {"size": None if o.size_px is None else round(float(o.size_px), 1),
+    # **一律換算到 1620 寬的座標。**
+    #
+    # 踩過（2026-08-09，使用者回報「錄影的時候就不會對焦了」）：**按下錄影的
+    # 那一刻 live view 從 1620×911 掉到 640×360。** 偵測器在實際影格上量，
+    # 所以臉寬跟著從 240 px 掉到 76 —— 幾何以為主體一秒內退後三倍，焦點
+    # 直接衝到遠端。而那正好發生在最要緊的那一刻。
+    #
+    # 第二層：`sharpness.gray()` 假設框是 1620 座標再自己換算成實際影格，
+    # 所以不正規化的話框會被縮兩次。
+    #
+    # 兩個問題同一個修法：**離開偵測器就換算，之後全系統只有一種座標。**
+    fw = (getattr(o, "frame", None) or (REF_W, 0))[0] or REF_W
+    k = REF_W / float(fw)
+    if k != 1.0:
+        for f in ("x", "y", "w", "h", "cx", "cy"):
+            if box.get(f) is not None:
+                box[f] = round(box[f] * k, 1)
+    out = {"size": None if o.size_px is None else round(float(o.size_px) * k, 1),
            "box": box, "conf": round(float(o.confidence), 3),
            "clipped": bool(o.clipped), "trusted": bool(o.trusted),
+           "frame": list(o.frame) if getattr(o, "frame", None) else None,
            "why": o.why}
     # 有兩個以上的候選才存 —— 「該對誰」需要它，而單人時它只是重複。
     cands = getattr(o, "candidates", None) or []
