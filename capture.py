@@ -220,7 +220,7 @@ def _start(args, w, extra=None):
 def cmd_track(args):
     """只錄，不動馬達。"""
     stream = _open_stream()
-    w = record.Writer(args.out, note=args.note, frames=not args.no_frames)
+    w = record.Writer(args.out, note=args.note, methods=methods.versions(), frames=not args.no_frames)
     try:
         _start(args, w)
         print(f"錄 {args.seconds:.0f} 秒 —— 正常走動就好。Ctrl-C 提早結束")
@@ -249,7 +249,7 @@ def cmd_track(args):
 def cmd_sweep(args):
     """掃過行程並錄下來。**這會拉焦，看得見也聽得見。**"""
     stream = _open_stream()
-    w = record.Writer(args.out, note=args.note, frames=not args.no_frames)
+    w = record.Writer(args.out, note=args.note, methods=methods.versions(), frames=not args.no_frames)
     motion = None
     try:
         lo, hi = _start(args, w, extra={"steps": args.steps,

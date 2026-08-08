@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import pathlib
 import re
 import sys
@@ -87,6 +88,58 @@ def registry():
     return found
 
 
+def versions():
+    """扁平的 {方法: 版號}，給錄影的 meta 用。
+
+    **錄好的素材也要記版號。** raw 和附加檔本來就記了 git 短碼，但那只說
+    「什麼時候錄的」，不說「什麼變了」—— 要知道一份素材需不需要重算，得比
+    對方法版號。踩過：`data/rectest/cues.jsonl` 是在 `EyeCue` 存在之前算的，
+    而那件事只有在有人去讀 `detectors` 欄位時才會發現。
+    """
+    return {k: v[0] for k, v in registry().items()}
+
+
+def check_data(root=None):
+    """掃 `data/`，比對附加檔記的方法版號和現在的。"""
+    root = pathlib.Path(root or ROOT / "data")
+    if not root.exists():
+        print("沒有 data/ 目錄")
+        return 0
+    now = versions()
+    stale = unknown = ok = 0
+    for d in sorted(x for x in root.iterdir() if x.is_dir()):
+        for side in sorted(d.glob("*.jsonl")):
+            if side.name == "log.jsonl":
+                continue
+            try:
+                head = json.loads(side.open().readline())
+            except Exception:
+                continue
+            if head.get("rec") != "side":
+                continue
+            was = head.get("methods")
+            tag = f"{d.name}/{side.stem}"
+            if was is None:
+                print(f"  ? 沒記版號  {tag}   （{head.get('code','?')}，"
+                      f"偵測器 {','.join(head.get('detectors') or [])}）")
+                unknown += 1
+                continue
+            bad = [f"{k} v{v}→v{now[k]}" for k, v in was.items()
+                   if k in now and now[k] != v]
+            missing = [k for k in now if k not in was]
+            if bad or missing:
+                print(f"  ⚠ 要重算  {tag}")
+                for b in bad:
+                    print(f"           {b}")
+                if missing:
+                    print(f"           新方法未涵蓋：{', '.join(missing)}")
+                stale += 1
+            else:
+                ok += 1
+    print(f"\n  {ok} 份最新 ｜ {stale} 份要重算 ｜ {unknown} 份沒記版號")
+    return 1 if stale else 0
+
+
 def citations():
     """從 FINDINGS 抓出每條結論引用的方法。回傳 (引用, 讀不懂的)。
 
@@ -116,7 +169,13 @@ def citations():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--list", action="store_true", help="只列方法")
+    ap.add_argument("--data", action="store_true",
+                    help="檢查 data/ 裡的附加檔是不是用舊版方法算的")
     args = ap.parse_args()
+
+    if args.data:
+        print("── 錄好的素材 ─────────────────────────────────────────")
+        return check_data()
 
     reg = registry()
     print(f"── 方法登記（{len(reg)} 個）"

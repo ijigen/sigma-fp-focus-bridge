@@ -32,6 +32,7 @@ import time
 import numpy as np
 
 import cues as cues_mod
+import methods
 from focus.record import Reader, Side
 from focus.subject import from_cue
 
@@ -148,6 +149,7 @@ def enrich(path, name="cues", force=False):
     t0 = time.time()
     n_hit = 0
     with Side(r.dir, name, by="cues.DEFAULT_CUES", detectors=names,
+              methods=methods.versions(),
               source="log.jsonl") as s:
         for i, f in enumerate(r.frames):
             jpeg = r.jpeg(f)
