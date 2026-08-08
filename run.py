@@ -49,6 +49,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--seconds", type=float)
     ap.add_argument("--record", help="把這次執行錄下來（raw + 決策附加檔）")
+    ap.add_argument("--fuse", action="store_true",
+                    help="把臉框和人框按雜訊加權合併成一個尺寸（見 subject.CUE_NOISE）")
     ap.add_argument("--no-sweep", action="store_true",
                     help="絕不掃描 —— 只用現有的模型跟焦")
     ap.add_argument("--coords", default="distance",
@@ -76,7 +78,7 @@ def main():
     motion = client.Motion(float(request("GET", "/api/focus")["focus_position"]))
     driver = LensDriver(motion)
     frames = iter(LiveFrames(stream))
-    subject = Subject()
+    subject = Subject(fuse=args.fuse)
     budget = Budget(model, lo, hi)
     predictor = loop_mod.predict_mod.Predictor(coords=args.coords)
     names = [c.name for c in cues_mod.DEFAULT_CUES]
@@ -173,6 +175,8 @@ def main():
             # ── 掃描 ──────────────────────────────────────────────────
             # **量的是「該清楚的區域」，不是追蹤的框** —— 近距離會是眼睛
             box, size_before = subject.focus_box, subject.size_px
+            # 學習要的是**參考線索直接量到**的那個，不是合併值
+            ref_before = subject.size_ref
             note(f"掃描：{plan.why}（±{plan.half:.0f}，"
                  f"{'雙向' if plan.both_ways else '單向'}）")
             if w is not None:
@@ -194,7 +198,7 @@ def main():
                 o2 = {k: from_cue(v) for k, v in cues_mod.measure_all(
                     cues_mod.DEFAULT_CUES, f2.jpeg, f2.t).items()}
                 subject.update(f2.t, {k: o2.get(k) for k in names})
-                if subject.visible and subject.direct:
+                if subject.visible and subject.size_ref:
                     size_after = subject.size_px
                     break
             sharp_after = (sharpness.measure(f2.jpeg, subject.focus_box)
@@ -213,8 +217,11 @@ def main():
                 driver.go(time.time(), r["pos"])
                 # **只從掃描確認的位置、而且只從直接量到的大小學。**
                 # `learnable` 比 `good` 嚴 —— 見 budget.done。
-                if learnable and size_before and subject.direct:
-                    model.learn_from_sweep(size_before, r["pos"])
+                # **學習只能用參考線索直接量到的大小。** 合併之後的 size_px
+                # 是推算的（見 subject._fuse），拿去學會把兩個線索的比例誤差
+                # 寫進曲線裡，一輩子錯。
+                if learnable and ref_before:
+                    model.learn_from_sweep(ref_before, r["pos"])
                 note(f"  → {r['pos']:.0f}（對比 {r['span']:.1f}×）"
                      + (f"  學：{len(model.pairs_size)} 組"
                         if learnable else f"  {why}"))

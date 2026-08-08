@@ -37,6 +37,7 @@ import sys
 import time
 
 import baseline
+import methods
 from client import FrameStream, Motion, request
 from focus import record
 
@@ -208,8 +209,11 @@ def _start(args, w, extra=None):
     st = request("GET", "/api/status")
     lo, hi = st["focus_range"]
     focal = float((st.get("camera_status") or {}).get("lens_focal_mm") or 28.0)
+    # **方法版號也記進去** —— git 短碼只說「什麼時候錄的」，不說「什麼變了」。
+    # `methods.py --data` 靠這個告訴你哪些素材該重算。
     w.meta(camera=got, camera_off_standard={k: list(v) for k, v in bad.items()},
-           focus_range=[lo, hi], lens_mm=focal, mode=args.mode, **(extra or {}))
+           focus_range=[lo, hi], lens_mm=focal, mode=args.mode,
+           methods=methods.versions(), **(extra or {}))
     if bad:
         print(f"⚠️  相機不在標準設定上（{'、'.join(bad)}）—— 記下來了，"
               f"但這批資料只能跟同樣設定的比")
@@ -220,7 +224,7 @@ def _start(args, w, extra=None):
 def cmd_track(args):
     """只錄，不動馬達。"""
     stream = _open_stream()
-    w = record.Writer(args.out, note=args.note, methods=methods.versions(), frames=not args.no_frames)
+    w = record.Writer(args.out, note=args.note, frames=not args.no_frames)
     try:
         _start(args, w)
         print(f"錄 {args.seconds:.0f} 秒 —— 正常走動就好。Ctrl-C 提早結束")
@@ -249,7 +253,7 @@ def cmd_track(args):
 def cmd_sweep(args):
     """掃過行程並錄下來。**這會拉焦，看得見也聽得見。**"""
     stream = _open_stream()
-    w = record.Writer(args.out, note=args.note, methods=methods.versions(), frames=not args.no_frames)
+    w = record.Writer(args.out, note=args.note, frames=not args.no_frames)
     motion = None
     try:
         lo, hi = _start(args, w, extra={"steps": args.steps,

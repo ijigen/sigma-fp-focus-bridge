@@ -594,6 +594,163 @@ def chase(frames, driver, box, lo, hi, *, start=None, op=None, log=print):
     return None, used, "找不到峰"
 
 
+
+#: ── 平台停止（DESIGN 第七節的 b 模式）──────────────────────────────────
+#: 移動速度。離線模擬（`simulate.py stop`）說 ≤800 單位/秒 時 98–100% 停在
+#: 平台內，1600 崩掉 —— 20 fps 下每個樣本走 80 單位，而平台只有 ±123。
+PLATEAU_RATE = 800.0
+#: 連續這麼多個樣本的總升幅低於門檻，就算「不再變好」。
+PLATEAU_RUN, PLATEAU_FRAC = 3, 0.02
+#: 要比這一趟的第一個樣本高這麼多倍，才准停。
+#:
+#: **沒有這道守衛，規則在起點就觸發** —— 離峰很遠的地方曲線也是平的。
+#: 模擬獨立撞到一次，而 `PULL_RISE` 早就記著同一件事。
+PLATEAU_RISE = 1.5
+#: 走了這麼多還沒爬升過，就掉頭。**產品裡不需要**（幾何給方向），
+#: 這只是為了讓 bench 能在沒有幾何的靜物上測。
+PLATEAU_GIVEUP = 2500.0
+
+
+
+def _walk_stream(frames, driver, box, a, b, *, rate, op=None):
+    """從 a 走向 b，**邊走邊吐 (位置, 銳利度)**，呼叫端可以隨時 break 停下來。
+
+    和 `_leg` 的差別只有一個：`_leg` 走完整趟才回傳，所以停止規則沒辦法在
+    半路生效。這裡用 generator，break 出去就停在當下。
+
+    **位置一樣是從指令歷史內插的**（扣掉 `map_lag(rate)`），所以和 `_leg`
+    的映射完全一致 —— 見〈相機在鏡頭行進中回報的是指令位置〉。
+    """
+    op = op or DEFAULT
+    it = iter(frames)
+    lag = map_lag(rate)
+    hist = []
+
+    def note(f):
+        if f is not None and f.pos is not None:
+            hist.append((f.t - (f.pos_age_ms or 0) / 1000.0, f.pos))
+
+    here = driver.position_at(time.time())
+    gap = abs((here if here is not None else a) - a)
+    if gap > 30.0:
+        driver.go(time.time(), a)
+        t0 = time.time()
+        while time.time() - t0 < settle_s(gap):
+            note(next(it, None))
+    dur = max(abs(b - a) / rate, 1e-3)
+    t0, sent = time.time(), 0.0
+    while True:
+        u = (time.time() - t0) / dur
+        if u >= 1.0:
+            return
+        if time.time() - sent >= 1.0 / 20.0:
+            sent = time.time()
+            driver.drive(sent, a + (b - a) * u)
+        f = next(it, None)
+        note(f)
+        if f is None or f.jpeg is None:
+            continue
+        g = gray(f.jpeg, box)
+        if g is None:
+            continue
+        # 影格看到的是 lag 秒前的鏡頭；用指令歷史把它掛回當時的位置
+        when = f.t - lag
+        pos = np.interp(when, [h[0] for h in hist], [h[1] for h in hist]) \
+            if len(hist) >= 2 else None
+        if pos is not None:
+            yield float(pos), op(*g)
+
+
+def plateau(frames, driver, box, lo, hi, *, start=None, op=None, log=print,
+            fit_after=True, rate=PLATEAU_RATE):
+    """走向峰，問「不再變好了嗎」就停。**不折返。**
+
+    DESIGN 第七節的 b 模式。和量過而失敗的爬山（`climb` / `puller`）差在問法：
+
+        爬山   問「變糟了嗎」→ 必須先開過頭 → 一定會折返 → 那是抽風
+        這裡   問「不再變好了嗎」→ 可以在平台裡就停
+
+    停在平台裡就夠了：離峰 ±123 單位銳利度只掉 10%，而十分之一個景深看不出來。
+
+    ## 移動本身就是取樣
+
+    沿路每一幀都在量，所以停下來的時候手上已經有一整條曲線 —— `fit_after=True`
+    就再擬一次峰、做一次修正。**那條掃描是免費的，它就是本來就要做的移動。**
+
+    ## 方向
+
+    產品裡由幾何免費給（主體變大就是走近）。這裡沒有幾何，所以走 `PLATEAU_GIVEUP`
+    還沒爬升過就掉頭一次 —— **那一次折返是 bench 的成本，不是方法的**。
+    """
+    op = op or DEFAULT
+    here = start if start is not None else driver.position_at(time.time())
+    pts, hist = [], []
+    t_start = time.time()
+
+    for leg in range(2):
+        target = hi if (leg == 0) == (here < (lo + hi) / 2) else lo
+        first = None
+        moved = 0.0
+        for pos, val in _walk_stream(frames, driver, box, here, target,
+                                     rate=rate, op=op):
+            pts.append((pos, val))
+            hist.append(val)
+            if first is None:
+                first = val
+            moved = abs(pos - here)
+            climbed = first > 0 and max(hist) / first >= PLATEAU_RISE
+            if climbed and len(hist) > PLATEAU_RUN:
+                base = hist[-PLATEAU_RUN - 1]
+                if base > 0 and (hist[-1] - base) / base < PLATEAU_FRAC:
+                    # **回報趨緩開始的那一點，不是觸發的那一點。**
+                    #
+                    # 規則要看 `PLATEAU_RUN` 個樣本才敢說「不再變好」，而那
+                    # 幾個樣本期間鏡頭一直在走。假相機實測（真峰已知）沒有這個
+                    # 修正時偏 +112 / +87 / −90 / −110 —— 方向一致，量級正好是
+                    # `PLATEAU_RUN × 速度 / 幀率` = 3 × 800 / 20 = 120 單位。
+                    stop_at = pts[-PLATEAU_RUN - 1][0]
+                    log(f"[{time.time()-t_start:4.1f}s] 平台  停在 {stop_at:.0f}"
+                        f"（觸發於 {pos:.0f}，回退 {PLATEAU_RUN} 個樣本；"
+                        f"{len(pts)} 個樣本）")
+                    return _plateau_finish(frames, driver, pts, stop_at,
+                                           lo, hi, fit_after, log, t_start)
+            if not climbed and moved > PLATEAU_GIVEUP:
+                log(f"    走了 {moved:.0f} 還沒爬升 → 掉頭（產品裡幾何會給方向）")
+                here = pos
+                hist, first = [], None
+                break
+        else:
+            here = target
+    return (pts[int(np.argmax([v for _, v in pts]))][0] if pts else None,
+            len(pts), "走完整段都沒停")
+
+
+def _plateau_finish(frames, driver, pts, stop_at, lo, hi, fit_after, log, t0):
+    """停下來之後：要不要用沿路收到的樣本再擬一次峰。"""
+    if not fit_after:
+        arrive(frames, driver, float(np.clip(stop_at, lo, hi)))
+        return stop_at, len(pts), "平台停止"
+    near = [(p, v) for p, v in pts if abs(p - stop_at) <= FINE_HALF]
+    if len(near) < 5:
+        arrive(frames, driver, float(np.clip(stop_at, lo, hi)))
+        return stop_at, len(pts), "平台停止（樣本不足，沒擬合）"
+    peak, width, n = peak_of(near)
+    # **修正量要小。** 大的修正表示停錯地方，那不該靠一次跳躍補救。
+    if abs(peak - stop_at) > FINE_HALF:
+        arrive(frames, driver, float(np.clip(stop_at, lo, hi)))
+        return stop_at, len(pts), f"平台停止（擬合差 {abs(peak-stop_at):.0f}，不採信）"
+    log(f"[{time.time()-t0:4.1f}s] 擬合  {stop_at:.0f} → {peak:.0f}"
+        f"（修正 {peak-stop_at:+.0f}，{len(near)} 點）")
+    arrive(frames, driver, float(np.clip(peak, lo, hi)))
+    return peak, len(pts), "平台停止+擬合修正"
+
+
+def plateau_only(frames, driver, box, lo, hi, **kw):
+    """純平台停止，不做擬合修正。"""
+    kw["fit_after"] = False
+    return plateau(frames, driver, box, lo, hi, **kw)
+
+
 def sample_at(frames, driver, box, target, *, op=None, n=4):
     """移到 `target`，等停穩，量 n 幀取中位數。回傳 (實際位置, 銳利度)。
 

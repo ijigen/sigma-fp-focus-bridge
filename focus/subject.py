@@ -170,6 +170,33 @@ def from_cue(o):
     return out
 
 
+#: 各線索的**幀間相對雜訊**，用來做反變異數加權（`Subject(fuse=True)`）。
+#:
+#: 實測 `data/me-live`（一個人、60 秒、一直跟焦）：
+#:
+#:     線索    覆蓋率   Δ中位   Δ90th   超過 5% 的幀
+#:     臉      100%     1.4%    5.1%      10.3%
+#:     身體    100%     0.2%    1.2%       0.9%    ← 安靜 7 倍，覆蓋率一樣
+#:     眼      93%      1.7%    4.5%       8.0%
+#:
+#: **身體不是反應遲鈍，是臉在抖。** 任何剛體的視角大小都同樣正比於 1/距離，
+#: 所以真正的距離變化在兩個線索上一樣大；真訊號的幀間分量必須 ≤0.2%，
+#: 所以臉那 1.4% 幾乎全是雜訊。
+#:
+#: 離線比較（同一份素材，size → position，總行程量化成景深格）：
+#:
+#:     臉寬（現行）                >1景深 4.7%   Δ90th 107   總行程 539
+#:     臉寬 + 信心≥0.75（現行閘門）        4.6%        105        437
+#:     臉寬 + 身體交叉檢查 <5%             0.7%         60        250
+#:     身體寬 ÷ 長期比值                  0.4%         26         87
+#:     **臉+身體 反變異數加權**            **0.3%**     **25**     **92**
+#:
+#: ⚠️ **這只證明平順，沒證明準。** 那份錄影沒有掃描，所以沒有真值。一個永遠
+#: 不動的線索總行程是 0 而且完全沒用 —— 見 FINDINGS〈偏頭：離線指標大勝，
+#: 實拍當場否決〉。**要準度要有掃描確認的峰。**
+CUE_NOISE = {"face": 0.014, "body": 0.002, "head": 0.014, "eye": 0.017}
+
+
 class _Ratio:
     """一個線索相對於參考線索的大小比例。只在兩者同時出現時學。
 
@@ -278,6 +305,7 @@ class Subject:
     """
 
     def __init__(self, prefer=PREFER, frame_w=1620.0, frame_h=911.0,
+                 fuse=False,
                  reacquire_hold_s=REACQUIRE_HOLD_S, min_conf=MIN_CONF,
                  body_above_yaw=BODY_ABOVE_YAW):
         #: 偵測中斷再回來之後，這麼久之內不更新尺寸。
@@ -301,6 +329,8 @@ class Subject:
         #: 偏差不是幀間抖動** —— 偏差會被曲線吸收，抖動每一幀都在。
         self.body_above_yaw = body_above_yaw
         self._hold_until = 0.0
+        #: 把所有給得出尺寸的線索按雜訊加權合併。**預設關**，見 CUE_NOISE。
+        self.fuse = bool(fuse)
         self.prefer = tuple(prefer)
         self.reference = self.prefer[0]
         self.frame_w, self.frame_h = float(frame_w), float(frame_h)
@@ -310,6 +340,10 @@ class Subject:
         self.box = None
         self.source = None          #: 哪個線索給的
         self.direct = False         #: 是不是參考線索直接量到的
+        #: 參考線索**這一幀直接量到**的大小。合併之後 `size_px` 不再是
+        #: 直接量到的，而學習只能用直接量到的（見 model.learn_from_sweep），
+        #: 所以那條路要走這個。
+        self.size_ref = None
         self.trusted = False
         self.t = None
         self.last_seen = None
@@ -337,6 +371,7 @@ class Subject:
 
         was = self.source          # 上一幀是誰給的尺寸 —— 判斷「接手」要用
         self.size_px = self.box = self.source = None
+        self.size_ref = None
         self.direct = self.trusted = False
         self.why_untrusted = None
         e = obs.get("eye")
@@ -361,6 +396,7 @@ class Subject:
                 continue          # 轉太多，這一幀的臉寬不拿來估距離
             if name == self.reference:
                 self.size_px, self.direct = o["size"], True
+                self.size_ref = o["size"]
             else:
                 r = self.ratios.get(name)
                 if not (r and r.ready):
@@ -380,6 +416,9 @@ class Subject:
                                       else "信心太低")
             break
 
+        if self.fuse and self.size_px is not None:
+            self._fuse(obs, t)
+
         if self.size_px is not None:
             self.last_seen = t
             self._trail.append((t, self.size_px, self.box,
@@ -392,6 +431,34 @@ class Subject:
     @property
     def visible(self):
         return self.size_px is not None
+
+    def _fuse(self, obs, t):
+        """把其他給得出尺寸的線索按雜訊加權併進 `size_px`。
+
+        **合併之後 `direct` 一律 False** —— 合併值是推算的，而推算的東西不能
+        拿去學（見 `model.learn_from_sweep`）。學習走 `size_ref`。
+
+        只併**比例已經學好**的線索：沒有比例就換算不到同一個尺度上。
+        """
+        terms = []
+        for name in self.prefer:
+            o = obs.get(name)
+            if not o or not o.get("size"):
+                continue
+            if name == self.reference:
+                v = o["size"]
+            else:
+                r = self.ratios.get(name)
+                if not (r and r.ready):
+                    continue
+                v = o["size"] * r.value(t)
+            w = 1.0 / max(CUE_NOISE.get(name, 0.014), 1e-6) ** 2
+            terms.append((v, w))
+        if len(terms) < 2:
+            return
+        tot = sum(w for _, w in terms)
+        self.size_px = sum(v * w for v, w in terms) / tot
+        self.direct = False
 
     def gone_for(self, t):
         return None if self.last_seen is None else t - self.last_seen
