@@ -198,6 +198,8 @@ the thing that pulls focus during a take.
 | **[docs/API.md](docs/API.md)** | Every endpoint and WebSocket message |
 | **[docs/PROTOCOL.md](docs/PROTOCOL.md)** | The camera's PTP protocol, measured |
 | **[docs/GOTCHAS.md](docs/GOTCHAS.md)** | The traps, likeliest first |
+| **[docs/HANDOVER.md](docs/HANDOVER.md)** | For whoever builds the focus-pulling tool: the macOS transport, and what actually happens when you drive the gimbal command set |
+| **[docs/RE_REQUESTS.md](docs/RE_REQUESTS.md)** | What the firmware still has to answer, and why each one blocks something |
 
 Writing your own implementation: GOTCHAS first, PROTOCOL second. The protocol is
 just work; the traps are what cost time.
