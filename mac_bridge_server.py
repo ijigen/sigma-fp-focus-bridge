@@ -35,6 +35,7 @@ import socket
 import sys
 import time
 from collections.abc import Callable
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -236,7 +237,7 @@ class BridgeState:
     #: 影格 metadata 讀的），那些確認純粹是浪費。
     #:
     #: 但不能無條件跳過：離開 AF 的第一筆寫入，位置會被相機吞掉，而偵測那件
-    #: 事**只能靠讀回**（見 _set_and_readback）。所以只在已經確認過在 MF 之後
+    #: 事**只能靠讀回**（見 _drive_focus）。所以只在已經確認過在 MF 之後
     #: 才省，任何可能改變模式的動作都把它清掉。
     known_mf: bool = False
     #: 影格迴圈的統計。「相機沒給」和「我們排隊太久放棄了」從外面看一模一樣，
@@ -254,6 +255,20 @@ class BridgeState:
     #: 33 ms 後才來），所以幾乎每一筆都會送出去。要知道實際比例只能數。
     pos_written: int = 0
     pos_superseded: int = 0
+    #: 想去的位置，None 表示沒有待辦。focus_driver_loop 會一直寫到真的到了
+    #: 為止 —— 相機在鏡頭移動中會靜靜丟掉對焦指令，見那個迴圈的說明。
+    focus_target: int | None = None
+    #: 因為相機正在移動而沒送出去的次數。這個數字大是正常的，代表我們沒有
+    #: 把指令丟進相機的耳聾期裡。
+    pos_deferred: int = 0
+    #: 補送的次數（送過了但沒到）。這個數字大代表相機比我們以為的更常丟。
+    pos_resent: int = 0
+    #: 最後一次真的寫進相機的目標，用來分辨「新目標」和「補送」。
+    last_written_target: int | None = None
+    #: 對焦驅動的逐筆紀錄，給診斷用。**這是為了停止用推理回答「相機到底
+    #: 收到並執行了什麼」** —— 那個問題先前被猜錯三次（以為相機丟指令、
+    #: 以為影格串流干擾、以為鏡頭慢三十倍）。append 到 deque 幾乎零成本。
+    drive_log: deque = field(default_factory=lambda: deque(maxlen=20000))
     last_face_eye_af: str | None = None
     last_face_eye_status: str | None = None
     last_focus_area: str | None = None
@@ -672,56 +687,152 @@ def clamp_to_range(position: int) -> tuple[int, bool]:
 _POSITION_TOLERANCE = 24
 
 
-def _set_only(position: int):
-    """只寫，不讀回。呼叫端要確定相機已經在 MF —— 見 state.known_mf。"""
-    set_focus_position(state.camera, position)
-    return None
+#: 待辦目標存在時，多久檢查一次相機閒了沒。沒有待辦時完全不花成本。
+#:
+#: 一次檢查是一筆狀態讀取（1.0 ms），相機能收指令的節奏本來就只有 8–15 次/秒
+#: （小移動實測聾 112–120 ms），所以 30 Hz 已經比它快一倍，再快只是浪費通道。
+FOCUS_DRIVE_INTERVAL = 1.0 / 30
+#: 同一個目標追多久還沒到就放棄。最遠端到最近端實測 250 ms 走完，3 秒是
+#: 十倍餘裕 —— 到這裡還沒到，就不是「還在路上」而是根本到不了。
+FOCUS_DRIVE_TIMEOUT_S = 3.0
 
 
-def _set_and_readback(position: int):
-    """在 executor 裡跑：設定位置，然後立刻讀回來。
+def _drive_focus(target: int) -> str:
+    """（診斷紀錄見 state.drive_log / GET /api/probe/drivelog）"""
+    """在 worker 裡跑：讀狀態，閒著而且還沒到就寫一次。
 
-    兩個動作放同一個 job，中間不會被別的 transaction 插進來，
-    readback 讀到的就確實是這次寫入的結果。
-
-    **從 AF 切到 MF 的那一次寫入，位置會被相機忽略。** 實測（起點 AF-S，
-    位置 8999）：
-
-        寫 6500  →  位置 8999，模式從 3 變成 1    ← 只有模式生效
-        寫 9000  →  位置 9005                    ← 已經在 MF，生效
-
-    set_focus_position 一次寫入同時帶 FocusMode=MF 和 FocusPosition，所以
-    離開 AF 之後的第一筆一定丟掉位置。平常看不出來，因為拉滑桿會連送很多
-    筆，第二筆就補上了 —— 但程式化地叫它「去某個位置」就會靜靜地失敗。
-
-    只在讀回真的不符時補寫一次，所以正常情況不多付任何代價。
+    讀和寫放同一個 job，中間不會被別的 transaction 插進來 —— 否則「讀到閒置」
+    和「寫入」之間可能已經有別人讓鏡頭動起來，我們就又寫進耳聾期裡。
     """
-    set_focus_position(state.camera, position)
-    try:
-        after = get_focus_state(state.camera)
-    except Exception as e:  # readback 失敗不該讓整個 set 算失敗
-        log.warning(f"set 後 readback 失敗：{e}")
-        return None
+    t_in = time.time()
+    f = get_focus_state(state.camera)
+    state.last_focus_position = f.FocusPosition
+    state.last_focus_state = f.FocusState
+    pos = f.FocusPosition
 
-    mode = getattr(getattr(after, "FocusMode", None), "name", None)
+    def note(outcome, wrote=None, after=None):
+        state.drive_log.append({
+            "t": round(t_in, 4), "target": target, "pos": pos,
+            "state": f.FocusState, "out": outcome, "wrote": wrote,
+            "after": after, "ms": round((time.time() - t_in) * 1000, 2)})
+
+    if f.FocusState != 0:                 # 還在動，寫了也是被丟掉
+        state.pos_deferred += 1
+        note("busy")
+        return "busy"
+    if pos is not None and abs(pos - target) <= _POSITION_TOLERANCE:
+        note("arrived")
+        return "arrived"
+    if target == state.last_written_target:
+        state.pos_resent += 1        # 送過同一個目標了，相機沒收到或沒走到
+    state.last_written_target = target
+    # 已經確定在 MF 就只送位置 —— 不必每一筆都重寫模式旗標。見
+    # set_focus_position 的說明：那些旗標是相機設定，而錄影中改設定會出事。
+    set_focus_position(state.camera, target, bare=state.known_mf)
+    state.pos_written += 1
+
+    # **從 AF 切到 MF 的那一次寫入，位置會被相機忽略。** 實測（起點 AF-S，
+    # 位置 8999）：寫 6500 → 位置仍是 8999、模式從 3 變成 1，只有模式生效；
+    # 再寫 9000 → 位置變 9005。set_focus_position 一次寫入同時帶
+    # FocusMode=MF 和 FocusPosition，所以離開 AF 之後的第一筆一定丟掉位置。
+    #
+    # 這一筆不能等驅動迴圈的下一輪 —— 呼叫端拿到回應時就該已經生效，
+    # 「叫它去某個位置卻靜靜地沒去」是這裡唯一要防的事。
+    #
+    # 確知已經在 MF 就不必讀：吞噬只發生在離開 AF 的那一次。寫入前的狀態
+    # 讀取則省不掉 —— 那是用來避免把指令送進相機的耳聾期，見上面。
+    if state.known_mf:
+        note("wrote", wrote=target)
+        return "wrote"
+    after = get_focus_state(state.camera)
+    state.last_focus_position = after.FocusPosition
+    state.last_focus_state = after.FocusState
     got = getattr(after, "FocusPosition", None)
-    if mode == "MF" and got is not None and abs(got - position) <= _POSITION_TOLERANCE:
-        state.known_mf = True      # 之後同一串寫入可以省掉讀回
-    if got is not None and abs(got - position) > _POSITION_TOLERANCE:
-        log.debug(f"位置沒寫進去（要 {position}，讀回 {got}）—— 補寫一次")
-        set_focus_position(state.camera, position)
+    mode = getattr(getattr(after, "FocusMode", None), "name", None)
+    if mode == "MF" and got is not None and abs(got - target) <= _POSITION_TOLERANCE:
+        state.known_mf = True
+    # 靜止卻沒到 = 被吞掉了；還在動則是正常的路上，不要重送
+    if (got is not None and abs(got - target) > _POSITION_TOLERANCE
+            and after.FocusState == 0):
+        log.debug(f"位置沒寫進去（要 {target}，讀回 {got}）—— 補寫一次")
+        set_focus_position(state.camera, target, bare=state.known_mf)
+        state.pos_written += 1
+        note("wrote+fixup", wrote=target, after=got)
+        return "wrote"
+    note("wrote", wrote=target, after=got)
+    return "wrote"
+
+
+async def focus_driver_loop():
+    """把「想去哪」變成「真的到了那裡」。
+
+    **相機在鏡頭移動中會靜靜丟掉對焦指令。** 實測：下一個 4000 單位的移動
+    （走完約 250 ms），之後 0/20/40/60/80/120/200 ms 送的第二個指令全部消失，
+    300 ms 送的才生效。分段斜坡也對得上 —— 切成三段時第 2、3 段完全沒生效，
+    鏡頭停在第 1 段的目標。
+
+    而相機**不發 PTP 事件**可以被動等待：手動移動、換對焦模式、AF 對到兩個
+    不同的點、拍一張，四種刺激各看 3 秒窗口，佇列全空（interrupt endpoint
+    是通的，ptpy 的背景執行緒一直在讀）。所以只能主動問。
+
+    少了這一段的後果使用者直接看得到：拖對焦滑桿放手，滑桿停在 11000、鏡頭
+    停在 9296。最後一筆指令正好落在移動中被丟掉，而沒有人補送。實測四次，
+    差 521 到 1704 單位 —— 而 f/1.4 的景深只有 ±100 單位。畫面上完全正常，
+    只是沒對到。
+
+    這件事放在 bridge 而不是各個 client：滑桿、web UI、focus ai 面對的是
+    同一台相機的同一個脾氣，各自實作一遍只會各自漏掉一次。
+    """
+    chasing, since = None, 0.0
+    while True:
+        target = state.focus_target
+        if target is None or not state.camera_connected:
+            chasing = None
+            await asyncio.sleep(0.02)
+            continue
+        if target != chasing:
+            chasing, since = target, time.time()
+        elif time.time() - since > FOCUS_DRIVE_TIMEOUT_S:
+            # 到不了的目標不值得用 30 Hz 追一輩子。會發生在回報的範圍比實際
+            # 機構範圍寬的時候 —— 相機收下指令、走到底、然後永遠差那幾十個
+            # 單位。放掉並留下紀錄，不要無聲地佔著通道。
+            log.warning(f"對焦目標 {target} 追了 {FOCUS_DRIVE_TIMEOUT_S:.0f} 秒"
+                        f"還沒到（停在 {state.last_focus_position}）—— 放棄")
+            if state.focus_target == target:
+                state.focus_target = None
+            chasing = None
+            continue
         try:
-            after = get_focus_state(state.camera)
+            outcome = await worker.call(lambda: _drive_focus(target),
+                                        priority=Priority.CONTROL)
+        except CameraUnavailable:
+            await asyncio.sleep(0.1)
+            continue
         except Exception as e:
-            log.warning(f"補寫後 readback 失敗：{e}")
-    return after
+            log.warning(f"對焦驅動失敗：{e}")
+            await asyncio.sleep(0.1)
+            continue
+        # 期間可能已經有更新的目標進來 —— 那就不能把待辦清掉
+        if outcome == "arrived" and state.focus_target == target:
+            state.focus_target = None
+            chasing = None
+            continue
+        await asyncio.sleep(FOCUS_DRIVE_INTERVAL)
 
 
 async def cam_set_position(position: int, confirm: bool = True) -> SetPositionResult:
-    """設定焦點位置。
+    """設定焦點位置 —— 交代目標，由 focus_driver_loop 負責讓它真的到。
 
-    coalesce：焦點位置是絕對值而不是增量，所以拖 slider 或 iOS 端高頻餵
-    目標值時，排隊中的舊值直接丟掉只送最新的，是正確也是想要的行為。
+    這裡不直接寫相機。焦點位置是絕對值而不是增量，所以拖 slider 或 iOS 端
+    高頻餵目標值時，只有最後一個有意義；而「什麼時候寫得進去」由相機決定，
+    不由呼叫端決定。
+
+    第一次嘗試是**同步**的，回來之前就試過一次。這件事有意義：拉滑桿要立刻
+    看到相機切進 MF（set_focus_position 一次寫入同時帶模式和位置），非同步
+    的話 UI 會有一段時間顯示著已經不成立的狀態。相機正在動時那一次會自動
+    跳過 —— _drive_focus 先讀狀態才決定寫不寫，所以不會白送。
+
+    confirm 已經沒有作用：到位保證現在是無條件的。留著參數是為了不改呼叫端。
     """
     target, clamped = clamp_to_range(position)
     if clamped:
@@ -730,25 +841,19 @@ async def cam_set_position(position: int, confirm: bool = True) -> SetPositionRe
     if target != state.last_focus_position_cmd:
         state.last_focus_position_cmd = target
         state.position_changed_at = time.time()
+    if state.focus_target is not None and state.focus_target != target:
+        state.pos_superseded += 1        # 舊目標還沒到就被改掉了
+    state.focus_target = target
 
-    # 確知在 MF 而且呼叫端不看結果時，省掉讀回（0.90 ms，比寫入本身還貴）
-    skip = (not confirm) and state.known_mf
-    result = await worker.call(
-        lambda: (_set_only(target) if skip else _set_and_readback(target)),
-        priority=Priority.CONTROL,
-        coalesce_key="set_position",
-    )
-    if isinstance(result, JobSkipped):
-        state.pos_superseded += 1
-        log.debug(f"set_position({target}) 被較新的指令取代")
+    try:
+        outcome = await worker.call(lambda: _drive_focus(target),
+                                    priority=Priority.CONTROL,
+                                    coalesce_key="set_position")
+    except CameraUnavailable:
         return SetPositionResult(position, target, applied=False, clamped=clamped)
-    state.pos_written += 1
-    if result is not None:
-        log.info(
-            f"set_position({target}) → readback: "
-            f"FocusMode={result.FocusMode}, FocusPosition={result.FocusPosition}, "
-            f"FocusState={result.FocusState}"
-        )
+    # 合併掉的那些不算失敗 —— 待辦目標已經記下，驅動迴圈會接手
+    if outcome == "arrived" and state.focus_target == target:
+        state.focus_target = None
     return SetPositionResult(position, target, applied=True, clamped=clamped)
 
 
@@ -948,6 +1053,7 @@ def _grab_view_frame() -> bytes | None:
 async def try_connect_camera() -> bool:
     """嘗試連線到相機，成功回 True。"""
     state.known_mf = False      # 新的 session，模式未知
+    state.focus_target = None   # 上一個 session 的待辦目標不算數
     # 開相機也走 worker，免得跟進行中的 transaction 撞在一起
     old = state.camera
     if old is not None:
@@ -1204,6 +1310,9 @@ async def broadcast_state(extra: dict | None = None) -> None:
         "focus_write_counts": {
             "written": state.pos_written,
             "superseded": state.pos_superseded,
+            "deferred": state.pos_deferred,
+            "resent": state.pos_resent,
+            "pending": state.focus_target,
         },
         "frame_rate": state.frame_rate,
         "active_lens_id": state.active_lens_id,
@@ -1283,6 +1392,9 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         "focus_write_counts": {
             "written": state.pos_written,
             "superseded": state.pos_superseded,
+            "deferred": state.pos_deferred,
+            "resent": state.pos_resent,
+            "pending": state.focus_target,
         },
     }))
 
@@ -1467,6 +1579,9 @@ async def handle_status(request: web.Request) -> web.Response:
         "focus_write_counts": {
             "written": state.pos_written,
             "superseded": state.pos_superseded,
+            "deferred": state.pos_deferred,
+            "resent": state.pos_resent,
+            "pending": state.focus_target,
         },
         "active_lens_id": state.active_lens_id,
         "ws_clients": len(state.ws_clients),
@@ -1611,6 +1726,9 @@ async def handle_focus_mode(request: web.Request) -> web.Response:
         # 這裡任何一個動作都可能把相機帶離 MF，而離開 AF 的第一筆寫入位置
         # 會被吞掉 —— 偵測它只能靠讀回，所以要重新開始確認。
         state.known_mf = False
+        # 還沒到的位置目標要作廢。set_focus_position 會強制切回 MF，
+        # 所以留著它就會把使用者剛選的 AF 模式搶掉。
+        state.focus_target = None
         for action in actions:
             action()
         state_after = get_focus_state(state.camera)
@@ -1720,7 +1838,16 @@ async def _do_record(action: str, request: web.Request) -> web.Response:
         if state.recording:
             return web.json_response(
                 {"error": "already recording", "recording": True}, status=409)
-        await worker.call(lambda: recording.start(state.camera), priority=Priority.CONTROL)
+        # `?af=1` 用 StartRecMovieAF(16) 而不是 StartRecMovie(32)。
+        #
+        # 這是在查「錄影中對焦馬達為什麼完全不動」。實測錄影中送對焦位置，
+        # 相機收下、focus_state 全程 0、鏡頭紋風不動，而它的能力表（
+        # CanSetInfo5 tag 0x0292）在錄影中仍然宣告對焦範圍 3168–14296。
+        # 兩種啟動方式的差別只在開始時跑不跑一次 AF —— 如果 AF 版會讓對焦
+        # 子系統在錄影期間保持活著，那位置寫入就可能生效。
+        af = request.query.get("af") in ("1", "true", "yes")
+        await worker.call(lambda: recording.start(state.camera, autofocus=af),
+                          priority=Priority.CONTROL)
         state.recording = True
         state.recording_started_at = time.monotonic()
         await broadcast_state({"event": "recording_started"})
@@ -2378,6 +2505,7 @@ async def main() -> None:
     state.reconnect_task = asyncio.create_task(reconnect_loop())
     polling_task = asyncio.create_task(state_polling_loop())
     liveview_task = asyncio.create_task(liveview_loop())
+    focus_task = asyncio.create_task(focus_driver_loop())
 
     # Bonjour
     zc, info = await advertise_bonjour()
@@ -2403,9 +2531,9 @@ async def main() -> None:
         log.info("收到中斷信號，準備關閉…")
     finally:
         # 先停掉會餵 job 的迴圈，再停 worker，最後才關相機
-        for t in (polling_task, liveview_task, state.reconnect_task):
+        for t in (polling_task, liveview_task, focus_task, state.reconnect_task):
             t.cancel()
-        for t in (polling_task, liveview_task, state.reconnect_task):
+        for t in (polling_task, liveview_task, focus_task, state.reconnect_task):
             with suppress(asyncio.CancelledError):
                 await t
         await worker.stop()

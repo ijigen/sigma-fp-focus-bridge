@@ -52,6 +52,13 @@ def reset():
     # 「確知在 MF」不能跨測試沿用 —— 那會讓某個測試繼承前一個的確知，
     # 於是本該讀回的第一筆被跳過，而測試看起來還是綠的
     B.state.known_mf = False
+    # 待辦目標和「上次寫了什麼」同樣不能跨測試沿用 —— 沿用的話某個測試
+    # 會繼承前一個的待辦，驅動迴圈把相機拉去上一個測試的位置
+    B.state.focus_target = None
+    B.state.last_written_target = None
+    B.state.pos_deferred = 0
+    B.state.pos_resent = 0
+    B.state.pos_written = 0
     B.state.shutter_unit = None
     B.state.released_camera = None
     B.state.frame_rate = 24.0
@@ -592,16 +599,19 @@ async def test_readback_is_skipped_only_when_the_mode_is_known():
                     raise AssertionError("沒等到 ack")
 
                 async with session.ws_connect(f"{base}/ws") as ws:
-                    # 剛連上，模式未知 —— 第一筆一定要讀回
+                    # 剛連上，模式未知 —— 寫入前的狀態讀取 + 寫入後的讀回
                     before = CAM.count("focus")
                     await set_pos(ws, 7000)
-                    assert CAM.count("focus") > before, "模式未知時竟然跳過讀回"
+                    assert CAM.count("focus") - before == 2, \
+                        f"模式未知時該讀兩次，實際 {CAM.count('focus') - before}"
 
-                    # 確認過在 MF 之後就不必再讀
+                    # 確認過在 MF 之後，寫入後的讀回可以省 —— 吞噬只發生在
+                    # 離開 AF 的那一次。寫入**前**那次省不掉：沒有它就會把
+                    # 指令送進相機移動中的耳聾期，而那筆會被靜靜丟掉。
                     before = CAM.count("focus")
                     await set_pos(ws, 7100)
-                    assert CAM.count("focus") == before, \
-                        "已經確知在 MF 還在讀回，那 0.90 ms 是白付的"
+                    assert CAM.count("focus") - before == 1, \
+                        f"確知在 MF 時該只讀一次，實際 {CAM.count('focus') - before}"
 
                     # 動過對焦模式之後，確知作廢
                     await session.post(f"{base}/api/focus/mode", json={"mode": "AF_S"})
@@ -794,15 +804,72 @@ async def test_liveview_interval_throttles_rather_than_delays():
 
 
 async def test_set_position_coalesces():
+    """連發十個目標，只有最後一個會被送到相機。
+
+    焦點位置是絕對值不是增量，中途那些一送出就過期了。合併現在有兩層：
+    job 佇列（同一個 coalesce_key 只留最新的）和待辦目標（focus_driver_loop
+    只追最新的那個）。兩層都只會讓最後一個到達相機。
+    """
     reset()
     async with running_worker():
-        # 模擬拖 slider / iOS 高頻餵目標值
         results = await asyncio.gather(
             *[B.cam_set_position(p) for p in range(100, 1100, 100)]
         )
+        assert B.state.focus_target in (None, 1000), B.state.focus_target
+        await drive_until_idle()
     assert CAM.set_log == [1000], CAM.set_log
-    assert [r.applied for r in results] == [False] * 9 + [True], results
-    print("✓ 連發 10 次位置設定只送 1 次 USB")
+    assert all(r.applied for r in results), results
+    assert CAM.position == 1000, CAM.position
+    print("✓ 連發 10 次位置設定只送 1 次 USB，而且真的到位")
+
+
+async def drive_until_idle(limit=40):
+    """代替 focus_driver_loop 跑，直到沒有待辦目標為止。
+
+    測試裡不啟動真的背景任務 —— 那會讓每個測試都得等真實時間。
+    """
+    for _ in range(limit):
+        target = B.state.focus_target
+        if target is None:
+            return
+        outcome = await B.worker.call(lambda t=target: B._drive_focus(t),
+                                      priority=B.Priority.CONTROL)
+        if outcome == "arrived" and B.state.focus_target == target:
+            B.state.focus_target = None
+    raise AssertionError(f"驅動 {limit} 次還沒到位（目標 {B.state.focus_target}）")
+
+
+async def test_position_survives_being_dropped_while_lens_moves():
+    """相機在鏡頭移動中會丟掉對焦指令 —— 丟掉的那一筆要被補送。
+
+    這是使用者看得到的那個 bug：拖對焦滑桿放手，滑桿停在 11000、鏡頭停在
+    9296。最後一筆指令正好落在移動中被丟掉，而舊版沒有人補送 —— 實測四次，
+    差 521 到 1704 單位，而 f/1.4 的景深只有 ±100。畫面上完全正常，只是
+    沒對到。
+    """
+    reset()
+    CAM.busy_after_write = 3        # 寫入後三次狀態讀取都回報移動中
+
+    # 先確認假相機真的會丟 —— 少了這個對照，下面就算全綠也只證明「沒事發生」
+    B.set_focus_position(CAM, 5000)
+    assert CAM.position == 5000 and CAM.moving_reads == 3
+    B.set_focus_position(CAM, 6000)                # 移動中 —— 該被丟掉
+    assert CAM.position == 5000, "假相機沒有模擬移動中丟指令"
+    assert CAM.dropped_log == [6000], CAM.dropped_log
+    CAM.reset(); reset(); CAM.busy_after_write = 3
+
+    async with running_worker():
+        # 模擬拖滑桿：連續餵目標，期間鏡頭一直在動
+        for pos in range(5000, 11001, 500):
+            await B.cam_set_position(pos)
+        assert B.state.focus_target == 11000, B.state.focus_target
+        await drive_until_idle()
+
+    assert CAM.position == 11000, (
+        f"鏡頭停在 {CAM.position}，不是 11000 —— 最後一筆被丟掉而沒人補送")
+    assert B.state.pos_deferred > 0, "沒有任何一筆因為相機在動而被押後"
+    print(f"✓ 拖滑桿放手後鏡頭真的走到最後那個位置"
+          f"（押後 {B.state.pos_deferred} 次，實際寫入 {B.state.pos_written} 次）")
 
 
 async def test_state_dir_follows_sudo_user():

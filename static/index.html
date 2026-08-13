@@ -409,9 +409,21 @@ function render() {
   setText($('rec-elapsed'), st.recording && st.recording_seconds != null
     ? Math.round(st.recording_seconds) + 's' : '');
 
+  // **對焦滑桿在錄影中不鎖。** 拍攝中拉焦正是對焦員的工作，鎖住它等於
+  // 讓這台機器做不到它存在的理由。
+  //
+  // 它原本和 clip-secs（測試片段長度）綁在同一個迴圈裡，而引入這道守衛的
+  // commit 逐條寫了每個鎖的理由，唯獨沒提對焦 —— 它寫的是「錄影中鎖住
+  // **設定**，因為途中改曝光會毀掉這一鏡」。對焦不是設定。
+  //
+  // 實測（追焦動作各跑十五秒，沒錄影 / 錄影中 / 停止後）：
+  //     對焦精度 |目標−回報| 中位   14 / 15 / 14 單位
+  //     即時影像漏幀              0 /  0 /  0
+  //     幀率                   25.6 / 21.0 / 26.1 fps（錄影中掉 18%，正常）
+  // 錄影中控焦跟不錄影時一樣準。
+  //
   // 錄影按鈕只看連線，不看 recording —— 否則要停止的時候反而按不下去
-  for (const id of ['pos-slider'])
-    setDisabled($(id), !live || st.recording);
+  setDisabled($('pos-slider'), !live);
   setDisabled($('btn-rec'), !live);
   setDisabled($('btn-release'), !connected || !!st.released);
   setDisabled($('btn-acquire'), !st.released);

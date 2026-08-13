@@ -17,6 +17,17 @@ def _script(html: str) -> str:
     return re.search(r"<script>(.*?)</script>", html, re.S).group(1)
 
 
+def _code_only(html: str) -> str:
+    """去掉註解。**「某個東西不存在」的斷言一律要用這個。**
+
+    否則會被自己的說明絆倒：解釋「為什麼不能寫成 X」的那行註解裡就有 X，
+    搜整份檔案就會命中。這個坑踩過兩次（`st.point_size || 0` 一次、
+    `clip-secs` 一次），兩次的症狀都是「程式是對的，測試卻紅了」，而那種
+    紅燈最貴 —— 它讓人開始懷疑沒問題的程式碼。
+    """
+    return re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", html, flags=re.S))
+
+
 
 def _run_js(html, fn_pattern, body):
     """把一個函式從網頁裡挖出來，用 macOS 內建的 JavaScriptCore 跑。
@@ -535,9 +546,9 @@ def test_the_protocol_probe_ui_is_gone():
     tail」—— 那是給當時的我看的筆記，對使用相機的人沒有意義。錄影與下載
     都能用了之後，它只剩雜訊。端點留著（/api/record/clip 仍可用於研究）。
     """
-    html = HTML.read_text()
+    code = _code_only(HTML.read_text())
     for gone in ("btn-clip", "clip-secs", "recordClip", "rec-status"):
-        assert gone not in html, f"還留著 {gone}"
+        assert gone not in code, f"還留著 {gone}"
     print("✓ 協定探測用的 UI 已移除")
 
 

@@ -54,6 +54,12 @@ class FakeCamera:
         self.calls: list[tuple[str, float]] = []
         # 讀第幾次 focus 之後才回報 Idle（模擬馬達still在動）
         self.idle_after_reads = 0
+        #: 每次成功寫入之後，接下來幾次狀態讀取會回報「移動中」。
+        #: 期間送進來的位置會被丟掉 —— 照真機的行為。
+        self.busy_after_write = 0
+        self.moving_reads = 0
+        #: 被丟掉的位置（沒進 set_log，因為相機根本沒接受）
+        self.dropped_log: list = []
         # CanSetInfo5 tag 658 回報的合法範圍。設成 None 模擬相機不回報。
         self.focus_range: tuple[int, int] | None = (5974, 11116)
         self.focal_length = 28
@@ -72,6 +78,26 @@ class FakeCamera:
         self.last_capture = "movie"
         from sigma_ptpy.enum import CaptStatus
         self.status0 = CaptStatus.Cleared
+        #: 錄影中 slot 0 回報的拍攝狀態。**真機的值還沒量到** —— 它正是
+        #: /api/probe/focusgate 存在的理由，所以這裡是個旋鈕而不是結論。
+        #: None = 錄影不影響回報值。
+        self.recording_capt_status = None
+        #: 開了就照反編譯讀到的閘門行為：拍攝狀態非 0 時，對焦位置寫入
+        #: 照收、鏡頭不動。預設關著 —— 這條閘門對真機還是假設。
+        self.focus_gated_by_capt_status = False
+        #: GIMBAL session 開了沒（韌體裡的 mgr[0x728]）。0x94xx 的指令在沒開
+        #: 的時候一律回 0x2003。
+        self.gimbal_session = False
+        #: 開了就讓 0x9411/0x9412 回 0x200f，模擬閘門擋下。
+        self.gimbal_focus_blocked = False
+        self.mesg_log: list = []
+        #: 沒有資料庫項目的 slot 回報什麼。
+        #:
+        #: 真機實測（2026-08-13）：拍一張不釋放時 slot 0 回 ImageGenCompleted、
+        #: slot 1 回 Cleared —— **有項目的回那一筆，沒項目的回別的東西**。
+        #: 所以「拍一張造出非 0」跟「全域變成非 0」是兩件事，而只看 slot 0
+        #: 分不出來。設了這個就是模擬「全域真的動了」。
+        self.global_capt_status = None
         # 影像資料庫：待取項目佔 [db_head, db_tail)，entries 存各筆的狀態
         self.entries: dict = {}
         self.db_head = 0
@@ -153,6 +179,18 @@ class FakeCamera:
         self.set_log.clear()
         self.calls.clear()
         self.idle_after_reads = 0
+        #: 每次成功寫入之後，接下來幾次狀態讀取會回報「移動中」。
+        #: 期間送進來的位置會被丟掉 —— 照真機的行為。
+        self.busy_after_write = 0
+        self.moving_reads = 0
+        #: 被丟掉的位置（沒進 set_log，因為相機根本沒接受）
+        self.dropped_log: list = []
+        self.recording_capt_status = None
+        self.focus_gated_by_capt_status = False
+        self.global_capt_status = None
+        self.gimbal_session = False
+        self.gimbal_focus_blocked = False
+        self.mesg_log.clear()
         self.focus_range = (5974, 11116)
         self.focus_settings = {"DMFPos": (340, 512), "FocusMode": _FocusMode.MF}
         self.focal_length = 28
@@ -168,6 +206,17 @@ class FakeCamera:
         }
         self.set_group_log.clear()
         self.groups = self._default_groups()
+        # 影像資料庫與拍攝狀態不能跨測試沿用。錄過一段之後 status0 會停在
+        # MovieGenCompleted，下一個測試就從「已經有東西沒被清掉」開始 ——
+        # 而現在有一條閘門看的正是這個值。
+        from sigma_ptpy.enum import CaptStatus
+        self.status0 = CaptStatus.Cleared
+        self.entries.clear()
+        self.db_head = 0
+        self.db_tail = 0
+        self.recording = False
+        self.shutter_fires = 0
+        self.files.clear()
 
     # -- sigma-ptpy 那邊會用到的 --------------------------------------
 
@@ -281,6 +330,30 @@ class FakeCamera:
             return types.SimpleNamespace(Data=self._encode_movie())
         raise RuntimeError(f"假相機不支援 {ptp.OperationCode}")
 
+    def mesg(self, ptp):
+        """沒有資料相位的指令。回應碼照 GIMBAL session 的狀態機走。
+
+        照韌體反編譯：0x9411/0x9412 要求 GIMBAL session 已開（[0x728]==3），
+        沒開回 0x2003。這樣「忘了先 OpenApplication」測得出來 —— 那個錯誤
+        在真機上只會回一個數字，很容易被讀成「指令不存在」。
+        """
+        op = ptp.OperationCode
+        self._tick("mesg:" + (op if isinstance(op, str) else f"0x{op:04x}"))
+        self.mesg_log.append((op, [int(p) for p in ptp.Parameter]))
+        code = 0x2001
+        if op == 0x9401:
+            code = 0x2003 if self.gimbal_session else 0x2001
+            if not self.gimbal_session:
+                self.gimbal_session = True
+        elif op == 0x9402:
+            self.gimbal_session = False
+        elif isinstance(op, int) and 0x9400 <= op <= 0x94FF:
+            if not self.gimbal_session:
+                code = 0x2003
+            elif op in (0x9411, 0x9412) and self.gimbal_focus_blocked:
+                code = 0x200F
+        return types.SimpleNamespace(ResponseCode=code, Parameter=[])
+
     def send(self, ptp, payload):
         self._tick("send:" + ptp.OperationCode)
         if ptp.OperationCode != "SigmaSetCamDataGroupMovie":
@@ -341,6 +414,22 @@ class FakeCamera:
                 self.db_tail += 1
             self.recording = False
 
+    def capt_status_code(self) -> int:
+        """閘門看的那個**全域**值。
+
+        **不是 slot 0。** 真機實測（2026-08-13）：拍一張不釋放之後 slot 0 回
+        ImageGenCompleted，而對焦照樣推得動 —— 所以閘門看的不是「slot 0 讀回
+        什麼」。有項目的 slot 回的是那一筆的完成狀態，跟反編譯讀到的那個全域
+        單例是兩回事。
+        """
+        if self.recording and self.recording_capt_status is not None:
+            status = self.recording_capt_status
+        elif self.global_capt_status is not None:
+            status = self.global_capt_status
+        else:
+            status = self.status0
+        return getattr(status, "value", status)
+
     def get_cam_capt_status(self, image_id=0):
         """狀態是分項目的：查哪一筆就回哪一筆。
 
@@ -350,7 +439,15 @@ class FakeCamera:
         from sigma_ptpy.enum import CaptStatus
         status = self.entries.get(image_id)
         if status is None:
-            status = self.status0 if image_id == 0 else CaptStatus.Cleared
+            # 有項目的 slot 回那一筆；沒項目的回全域。實測的形狀見
+            # global_capt_status 的說明。
+            status = (self.global_capt_status if self.global_capt_status is not None
+                      else self.status0 if image_id == 0 else CaptStatus.Cleared)
+        if self.recording and self.recording_capt_status is not None and image_id == 0:
+            # 只動 slot 0：反編譯讀到的是個全域單例，但這台假相機原本記的是
+            # 「狀態分項目」的實測。兩者哪個對還沒查清楚，所以不替沒量過的
+            # 項目編造值。
+            status = self.recording_capt_status
         return types.SimpleNamespace(
             ImageId=image_id, ImageDBHead=self.db_head, ImageDBTail=self.db_tail,
             CaptStatus=status, DestToSave=None)
@@ -423,24 +520,48 @@ def install(camera: FakeCamera | None = None) -> FakeCamera:
 
     def get_focus_state(c):
         c._tick("focus")
-        moving = c.count("focus") < c.idle_after_reads
+        moving = c.count("focus") < c.idle_after_reads or c.moving_reads > 0
+        if c.moving_reads > 0:
+            c.moving_reads -= 1
         return FakeFocusState(c.position, 1 if moving else 0, **c.focus_settings)
 
-    def set_focus_position(c, position):
+    def set_focus_position(c, position, bare=False):
         # 忠實反映真機：為了不讓相機搶回焦點，這裡會強制切到 MF。
         # 「拉過滑桿就回不去 AF」的成因就在這裡，要能被測出來。
         #
         # 而且**從 AF 切到 MF 的那一筆，位置會被相機忽略**。實測起點 AF-S、
         # 位置 8999 時寫 6500，讀回仍是 8999 而模式變成 MF；再寫一次才生效。
         # 假相機照做，不然「叫它去某個位置卻靜靜地沒去」測不出來。
+        #
+        # bare=True 只送位置、不帶模式旗標，所以也不會有「切模式吞掉位置」
+        # 那一下 —— 呼叫端只在確知已經是 MF 時才這樣送。
         from sigma_ptpy.enum import FocusMode, PreConstAF
         c._tick("set")
+        # **鏡頭移動中送的位置會被相機靜靜丟掉。** 實測：下一個 4000 單位的
+        # 移動（走完約 250 ms），之後 0/20/40/60/80/120/200 ms 送的第二個
+        # 指令全部消失，300 ms 送的才生效。少了這一條，「滑桿放手後鏡頭停在
+        # 半路」測不出來 —— 實測差 521 到 1704 單位。
+        if c.moving_reads > 0:
+            c.dropped_log.append(position)
+            return
+        # 反編譯讀到的閘門：處理器只在拍攝狀態 == 0 時才真的驅動對焦，
+        # 否則指令被 ACK、鏡頭不動。**對真機還是假設**，所以預設關著。
+        #
+        # 注意閘門看的是「現在回報的狀態」而不是「錄影中與否」—— 停止錄影
+        # 之後狀態停在 MovieGenCompleted，於是對焦一樣不動。那正是實測到的
+        # 「停錄也不恢復，只有 release + acquire 解得開」。
+        if c.focus_gated_by_capt_status and c.capt_status_code() != 0:
+            c.dropped_log.append(position)
+            return
         c.set_log.append(position)
-        was_af = getattr(c.focus_settings.get("FocusMode"), "name", None) != "MF"
-        c.focus_settings["FocusMode"] = FocusMode.MF
-        c.focus_settings["PreConstAF"] = PreConstAF.Off
+        was_af = (not bare and
+                  getattr(c.focus_settings.get("FocusMode"), "name", None) != "MF")
+        if not bare:
+            c.focus_settings["FocusMode"] = FocusMode.MF
+            c.focus_settings["PreConstAF"] = PreConstAF.Off
         if not was_af:
             c.position = position
+        c.moving_reads = c.busy_after_write
 
     def read_capabilities(c):
         c._tick("capabilities")

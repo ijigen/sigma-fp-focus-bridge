@@ -836,24 +836,42 @@ def set_focus_point(cam: SigmaPTPy, y: int, x: int) -> None:
     cam.set_cam_data_group_focus(CamDataGroupFocusExt(DMFPos=(int(y), int(x))))
 
 
-def set_focus_position(cam: SigmaPTPy, position: int) -> None:
+def set_focus_position(cam: SigmaPTPy, position: int, bare: bool = False) -> None:
     """直接驅動鏡頭對焦馬達到指定位置。
 
     Args:
         position: SHORT 範圍依鏡頭。小=遠，大=近。
                   先呼叫 get_focus_range() 確認有效範圍。
+        bare: 只送位置，不碰模式旗標。**已經確定在 MF 時要用這個。**
 
-    必須同時關掉所有「自動搶回焦點」的子系統：
+    第一次寫入必須同時關掉所有「自動搶回焦點」的子系統：
       - FocusMode=MF：不要 AF
       - AFLock=Off：不要鎖住舊位置
       - PreConstAF=Off：不要持續 AF（這個預設 ON，會 override 你的 position）
+
+    **但之後每一筆都重寫它們是有代價的。** 追焦時每秒送十幾到八十筆，等於
+    每秒對相機寫幾十次設定。`bare=True` 只送 FocusPosition（encode 只送非
+    None 的欄位），省掉那些。
+
+    **錄影中對焦完全不動，兩者都不是原因。** 實測：一開始錄影馬達就停止
+    回應，停止錄影也不恢復，只有 release 再 acquire 才解得開，而相機不報錯
+    —— 指令照收、focus_state 回報閒置、模式旗標全對，就是不動。
+
+    反編譯給了機制：這個 opcode 的處理器只在拍攝狀態為 0（閒置）時才真的
+    呼叫對焦驅動，其他一律 ACK 之後丟掉。所以無論送不送那三個旗標，錄影中
+    都一樣不動 —— 這條路上沒有可調的東西。
+
+    韌體裡還有第二個進入點（GIMBAL_Exec*FocusDriving）呼叫同一個驅動器，
+    閘門較寬鬆。完整的證據與界線見 docs/PROTOCOL.md 的 "The focus drive is
+    gated on the capture state"，量測工具是 POST /api/probe/focusgate。
     """
-    focus = CamDataGroupFocusExt(
-        FocusMode=FocusMode.MF,
-        AFLock=AFLock.Off,
-        PreConstAF=PreConstAF.Off,
-        FocusPosition=position,
-    )
+    focus = (CamDataGroupFocusExt(FocusPosition=position) if bare else
+             CamDataGroupFocusExt(
+                 FocusMode=FocusMode.MF,
+                 AFLock=AFLock.Off,
+                 PreConstAF=PreConstAF.Off,
+                 FocusPosition=position,
+             ))
     cam.set_cam_data_group_focus(focus)
 
 
