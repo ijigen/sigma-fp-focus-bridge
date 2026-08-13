@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import struct
 from typing import Any
 
 
@@ -99,6 +100,22 @@ def recv_raw(cam, opcode, params: list[int] | None = None) -> bytes:
 
     位置值得記：0x902C 就在 0x902D（GetPictFileInfo2）前面，0x902E 在後面。
 
+    ⚠️ **上面那句「完整」只對讀取類成立，而且範圍比想像的窄。** 這個函式只做
+    data-in，所以一個沒有資料相位的動作指令會被記成失敗 —— 分不出「沒有這個
+    指令」和「有，但它不吐資料」。
+
+    韌體反編譯把這件事釘死了：**0x9038 是 GPS 指令**，而上面掃描的紀錄是
+    「USBTimeoutError，相機掉線，只能斷電」。指令是存在的，掉線只是因為我們
+    對一個寫入類指令等了一個永遠不會來的資料相位。所以這裡每一條「掉線」和
+    「沒有資料相位」都不能讀成「空號」。
+
+    還活著的候選（正常完成、沒有資料相位、相機安然無恙）：0x901E、0x901F、
+    0x903B ~ 0x9042。而且掃的時候參數全是空的或 0。
+
+    **而且 0x9010~0x9042 這個範圍本身就不完整。**韌體裡至少還有 0x9109 與
+    0x9433（SetGpsParam），都在掃描範圍外。GIMBAL 系列若共用一個 0x94xx
+    opcode，這裡從來沒碰過它。
+
     Raises:
         ProbeError: opcode 名稱不認得，或相機拒絕。
     """
@@ -122,6 +139,176 @@ def recv_raw(cam, opcode, params: list[int] | None = None) -> bytes:
         return bytes(cam.recv(ptp).Data)
     except Exception as e:
         raise ProbeError(f"{type(e).__name__}: {e}") from e
+
+
+#: GIMBAL 指令組。**來源是韌體 v5.02 自己的指令表**，不是 sigma-ptpy —— 那個
+#: 函式庫完全不知道有這一組。表在 seg1 的 data 段（0xC2F23124 起），每筆 16
+#: bytes 的 {u32 opcode, ptr handler, ptr name, ptr aux}，名字是相機自己的。
+#:
+#: 這一組存在的意義：對焦驅動有兩個進入點，而它們的閘門不同。
+#: SetCamDataGroupFocus(0x9032) 要求拍攝狀態 == 0，錄影必擋；GIMBAL 的
+#: Exec*FocusDriving 只要求 != 1。雲台跟焦器本來就要在錄影中拉焦。
+GIMBAL_OPCODES = {
+    "GIMBAL_OpenApplication": 0x9401,
+    "GIMBAL_CloseApplication": 0x9402,
+    "GIMBAL_GetCamState": 0x9403,
+    "GIMBAL_SetCamFocusAllowance": 0x9404,
+    "GIMBAL_GetFocusPosition": 0x9405,
+    "GIMBAL_ExecRelativeFocusDriving": 0x9411,
+    "GIMBAL_ExecAbsoluteFocusDriving": 0x9412,
+    "GIMBAL_StartAutoFocus": 0x9413,
+    "GIMBAL_StopAutoFocus": 0x9414,
+    "GIMBAL_StartStillCapture": 0x9421,
+    "GIMBAL_StopStillCapture": 0x9422,
+    "GIMBAL_StartMovieRecording": 0x9423,
+    "GIMBAL_StopMovieRecording": 0x9424,
+    "GIMBAL_ShiftParameter": 0x9431,
+    "GIMBAL_GetParameter": 0x9432,
+    "GIMBAL_SetGpsParam": 0x9433,
+}
+
+#: GIMBAL 的 handler 到處用這四個回應碼（韌體反編譯確認）。標準 PTP 的名字
+#: 跟韌體實際的用法不完全一樣 —— 0x200F 標準叫 AccessDenied，這裡的意思是
+#: 「閘門擋下」；0x2019 標準叫 DeviceBusy，這裡是一般失敗。照韌體的用法寫。
+RESPONSE_CODES = {
+    0x2001: "OK",
+    0x2003: "GIMBAL session 沒開，或狀態不對（標準名 SessionNotOpen）",
+    0x200F: "閘門擋下 —— 模式／對焦許可／拍攝狀態（標準名 AccessDenied）",
+    0x2019: "一般失敗（標準名 DeviceBusy）",
+}
+
+
+def _response_number(raw) -> int | None:
+    """把 ptpy 回的 ResponseCode 轉成數字。
+
+    ptpy 的 ResponseCode 是 construct 的 Enum，認得的值回**字串名字**、
+    認不得的原樣通過。只接受 int 的話，`0x2003` 會變成 "SessionNotOpen"
+    然後 response_code 靜靜地變成 None —— 而回應碼正是這個函式唯一的產出。
+    """
+    if isinstance(raw, int):
+        return raw
+    if raw is None:
+        return None
+    try:
+        from sigma_ptpy.sigma_ptp import SigmaPTP
+        enc = SigmaPTP.__new__(SigmaPTP)._ResponseCode().encoding
+        val = enc.get(str(raw))
+        return int(val) if isinstance(val, int) else None
+    except Exception:
+        return None
+
+
+def f32_bits(value: float) -> int:
+    """把 float 轉成它的 IEEE-754 位元，當 u32 送。
+
+    `GIMBAL_ExecRelativeFocusDriving`(0x9411) 的 Parameter1 是 **float32 的
+    位元**，不是整數脈衝 —— handler 從 obj+0x0C 讀 4 bytes 當 float 用。
+    這跟 Absolute(0x9412) 不一樣，那個的同一個位置直接當整數位置。
+
+    送錯型別不會有明顯症狀：整數 1 的位元當 float 讀是 1.4e-45，驅動量約等於
+    零，看起來就像「指令被吃掉了」—— 跟閘門擋下無法分辨。
+    """
+    return int.from_bytes(struct.pack("<f", float(value)), "little")
+
+
+#: 有資料相位、**不能**走 send_raw 的指令。
+#:
+#: 這張表是實機事故換來的：`SigmaCloseApplication` 其實是 data-out（送一個
+#: 10 bytes 的 payload），拿 mesg() 送它，相機會等一個永遠不會來的資料相位，
+#: 然後 USB 逾時、掉線、bridge 再也連不回去。
+#:
+#: 名稱規則：sigma-ptpy 的 SigmaGet* 全是 data-in；下面列的是 data-out。
+#: GIMBAL 那組唯一有資料相位的是 0x9401（回機型／序號／協定版本）。
+_DATA_OUT = {
+    "SigmaCloseApplication", "SigmaSnapCommand", "SigmaSetCamClockAdj",
+    "SigmaSetCamDataGroup1", "SigmaSetCamDataGroup2", "SigmaSetCamDataGroup3",
+    "SigmaSetCamDataGroup4", "SigmaSetCamDataGroup5",
+    "SigmaSetCamDataGroupFocus", "SigmaSetCamDataGroupMovie",
+}
+_DATA_IN_OPCODES = {0x9401}          # GIMBAL_OpenApplication
+
+
+def _has_data_phase(opcode) -> str | None:
+    """這個 opcode 有資料相位嗎？有的話回傳它是哪一種，給錯誤訊息用。"""
+    if isinstance(opcode, str):
+        if opcode in _DATA_OUT:
+            return "data-out"
+        if opcode.startswith("SigmaGet") or opcode == "SigmaConfigApi":
+            return "data-in"
+        if opcode == "GIMBAL_OpenApplication":
+            return "data-in"
+    elif opcode in _DATA_IN_OPCODES:
+        return "data-in"
+    return None
+
+
+def send_raw(cam, opcode, params: list[int] | None = None,
+             force: bool = False) -> dict:
+    """發一個**沒有資料相位**的 PTP 指令，回傳回應碼與回應參數。
+
+    `recv_raw()` 等資料相位，所以一個 no-data 的動作指令在那裡會被記成失敗
+    —— 分不出「沒有這個指令」和「有，但它不吐資料」。這個專案先前那次
+    0x9010–0x9042 全掃就是這樣把 0x9038（SetCamDataGroupGPS，真實存在的
+    寫入指令）記成「相機掉線的空號」。
+
+    ⚠️ **這是會讓相機做事的指令，不是讀取。** 韌體裡的指令表已經確認
+    0x901D 是 ClearImageDBAll —— 那會清掉整個影像資料庫。送之前先確認
+    opcode 是什麼。
+
+    Args:
+        opcode: 名稱或數值。
+        params: 最多 5 個 u32。float 型別的參數要先過 f32_bits()。
+    """
+    from construct import Container
+
+    if isinstance(opcode, str):
+        # GIMBAL 的名字先查 —— sigma-ptpy 的表裡沒有它們，直接查會被當成
+        # 未知名稱擋掉，而那是這一組唯一的用途。
+        if opcode in GIMBAL_OPCODES:
+            opcode = GIMBAL_OPCODES[opcode]
+        elif opcode not in known_opcodes():
+            raise ProbeError(f"unknown opcode: {opcode}")
+    elif isinstance(opcode, int):
+        if not 0x1000 <= opcode <= 0xFFFF:
+            raise ProbeError(f"opcode out of range: 0x{opcode:04x}")
+    else:
+        raise ProbeError("opcode must be a name or a number")
+
+    phase = _has_data_phase(opcode)
+    if phase and not force:
+        name = opcode if isinstance(opcode, str) else f"0x{opcode:04x}"
+        raise ProbeError(
+            f"{name} 有 {phase} 的資料相位，不能從這裡送。"
+            f"{'用 /api/probe/ptp（data-in）' if phase == 'data-in' else ''}"
+            "拿 mesg() 送一個有資料相位的指令，相機會等一個不會來的相位、"
+            "USB 逾時然後掉線 —— SigmaCloseApplication 就是這樣掛掉一次的。")
+
+    params = list(params or [])
+    if len(params) > 5:
+        raise ProbeError("PTP 一個指令最多 5 個參數")
+    for p in params:
+        if not isinstance(p, int) or not 0 <= p <= 0xFFFFFFFF:
+            raise ProbeError(f"參數要是 u32：{p!r}")
+
+    ptp = Container(
+        OperationCode=opcode,
+        SessionID=cam._session,
+        TransactionID=cam._transaction,
+        Parameter=params,
+    )
+    try:
+        resp = cam.mesg(ptp)
+    except Exception as e:
+        raise ProbeError(f"{type(e).__name__}: {e}") from e
+
+    raw = getattr(resp, "ResponseCode", None)
+    code = _response_number(raw)
+    return {
+        "response": str(raw),
+        "response_code": code,
+        "meaning": RESPONSE_CODES.get(code) if code is not None else None,
+        "params": [int(x) for x in (getattr(resp, "Parameter", None) or [])],
+    }
 
 
 def drain_events(cam, seconds: float = 2.0, interval: float = 0.05) -> list[dict]:
