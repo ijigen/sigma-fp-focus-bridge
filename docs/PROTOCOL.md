@@ -451,6 +451,59 @@ cannot do.
 **[M]** It also drives at state 3 — after the take has stopped — which is exactly
 where the `0x9032` path stays dead until release + acquire.
 
+#### The whole camera layer is seven commands
+
+**[M]** Nothing from the `0x90xx` family is needed. No `ConfigApi`, no
+`CloseApplication`. Measured end to end through ImageCaptureCore, as an ordinary
+user with no `sudo`:
+
+```
+0x9401  GIMBAL_OpenApplication        0x2001, 79 bytes    107 ms
+0x9404  GIMBAL_SetCamFocusAllowance   Parameter1 = 1        6 ms
+0x9412  ExecAbsoluteFocusDriving      Parameter1 = target   0.9 ms
+0x9405  GIMBAL_GetFocusPosition       → response params     0.9 ms
+0x9402  GIMBAL_CloseApplication                           103 ms
+```
+
+Opening and closing cost about 100 ms each and happen once per take. Everything
+inside the loop is under a millisecond: a drive plus a read-back is **0.79 ms
+median** over 17,481 rounds. At 60 Hz that is a twentieth of the frame budget, so
+the transport is nowhere near being the limit.
+
+`0x9401` is the only one with a data phase; the rest are no-data and return their
+values in the **response parameters**. Probing them data-in reports them as empty,
+which is what made them look broken at first.
+
+#### Corrected: the drive is refused, not swallowed
+
+This is the difference that decides how a focus loop is written.
+
+`0x9032` **silently drops** commands while the motor is moving — acknowledged,
+gone, indistinguishable from a command that landed. The whole retry-and-resend
+machinery in `_drive_focus` exists because of that.
+
+**[M] `0x9412` refuses them, out loud.** 17,481 drives at roughly 1,100 per second
+against a moving motor: **98 accepted, 17,383 answered `0x200F`**, zero silent
+losses. The camera tells you every time.
+
+So the loop does not have to guess when the motor is free — it sends, reads the
+code, and knows. Two consequences worth writing down:
+
+- The **retarget rate is bounded by how long a move takes, not by how fast you can
+  send.** About six accepted drives per second in that run. Sending faster buys
+  nothing; a tracker that recomputes per frame will have most of its commands
+  refused, and that is normal rather than a fault.
+- Slow tracking follows well: a triangle sweep across 6,000 units at 4 s per cycle
+  held a median error of 470 units.
+
+> **[M] One response code is not survivable on macOS.** `0x200F` is harmless —
+> 17,383 of them, zero transport errors. `0x2003` takes the ImageCaptureCore
+> device away entirely, because that code means *your PTP session is gone* in
+> standard PTP and Sigma has overloaded it for *the GIMBAL session is not open*.
+> Track the session state and never send a command that can answer `0x2003`:
+> nothing before `0x9401` succeeds, and never `0x9401` twice.
+> [Trap 11](GOTCHAS.md#11-imagecapturecore-dies-on-0x2003-and-only-on-0x2003).
+
 **[?]** Whether switching modes mid-take interrupts recording. Never measured,
 and at 750 ms per switch there is no design that wants to.
 

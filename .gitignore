@@ -17,3 +17,6 @@ dist/
 photos/
 movies/
 !docs/demo.mp4
+
+# spike 的編譯產物。原始碼在，binary 不必進版控（見 README）。
+spike/icprobe

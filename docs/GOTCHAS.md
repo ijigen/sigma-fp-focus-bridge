@@ -15,6 +15,7 @@ Look up what you are seeing.
 | The body's buttons are dead | [the API owns the camera](#9-opening-the-api-resets-the-camera) |
 | Stuck in manual focus forever | [position writes force MF](#10-a-position-write-forces-mf) |
 | AF-S behaves like AF-C | [Pre-AF is not AF-C](#10-a-position-write-forces-mf) |
+| Every command returns `-21400` after one refusal | [ImageCaptureCore reads `0x2003` as its own session dying](#11-imagecapturecore-dies-on-0x2003-and-only-on-0x2003) |
 
 ---
 
@@ -125,6 +126,13 @@ So the transport swap is viable on every axis that was in doubt: reads, bulk
 transfer, writes, throughput, and concurrency semantics. What remains is
 engineering, not discovery — bridging a completion-block API onto the synchronous
 worker, and deciding whether losing Linux is acceptable.
+
+> **There was an axis nobody thought to doubt.** Every measurement above uses
+> commands that answer `0x2001`. Hand ImageCaptureCore a `0x2003` and it takes
+> the device away —
+> [trap 11](#11-imagecapturecore-dies-on-0x2003-and-only-on-0x2003). Still
+> viable, but the caller now owes the transport something: never send a command
+> that can answer `0x2003`.
 
 ---
 
@@ -311,3 +319,49 @@ after the first drag.
 
 **`PreConstAF` is Pre-AF, not AF-C.** Turn it on for AF-S and the camera hunts
 continuously — single AF that behaves like continuous AF. Tie it to AF-C only.
+
+---
+
+## 11. ImageCaptureCore dies on `0x2003`, and only on `0x2003`
+
+`ICCameraDevice.requestSendPTPCommand` is the way to talk to the camera on macOS
+without `sudo` — it goes *through* `ptpcamerad` instead of racing it. It carries
+vendor opcodes, no-data commands, and hands back the full PTP response container
+with its parameters. Measured at 0.8 ms per command.
+
+**Then one response code takes the whole device away.**
+
+```
+GIMBAL_OpenApplication  (already open)   → 0x2003
+GIMBAL_GetFocusPosition                  → ICReturn -21400
+GIMBAL_GetCamState                       → -21400
+GIMBAL_CloseApplication                  → -21400      ...forever
+```
+
+Nothing recovers it short of re-enumerating the device. And `0x2003` is not an
+error here — it is the normal answer to "open a session that is already open".
+
+**Why:** `0x2003` is standard PTP for `SessionNotOpen`, and the session it refers
+to is the one ImageCaptureCore itself opened. Apple reads it as *your session is
+gone* and tears down, which is the correct reading of the standard meaning. Sigma
+overloads the same code for "the **GIMBAL application** session is not open" — a
+different session entirely. The collision is in the protocol, not in the
+framework.
+
+**`0x200F` is harmless.** This matters, because `0x200F` is the one you cannot
+avoid — it is what the focus gate returns while the motor is busy. Measured:
+17,383 of them in one 16-second run, zero transport errors, device healthy
+throughout.
+
+| | |
+|---|---|
+| `0x200F` gate refusal | unavoidable, harmless |
+| `0x2003` wrong session state | avoidable, fatal to the transport |
+
+So the rule is narrow and livable: **track the session state yourself and never
+send a command that can answer `0x2003`.** Do not send GIMBAL commands before
+`0x9401` succeeds, and do not send `0x9401` twice. Both are things a program
+already knows.
+
+libusb has none of this — there a refusal is just a number. That is the trade
+for `sudo`.
