@@ -2191,6 +2191,478 @@ async def handle_ptp_probe(request: web.Request) -> web.Response:
     return web.json_response(out)
 
 
+async def handle_ptp_send(request: web.Request) -> web.Response:
+    """研究用：發一個**沒有資料相位**的 PTP 指令。
+
+    GET  /api/probe/send        列出 GIMBAL 指令組與回應碼
+    POST /api/probe/send {"opcode": "GIMBAL_ExecRelativeFocusDriving",
+                          "params": [{"f32": 12.5}, 0]}
+
+    `/api/probe/ptp` 等資料相位，所以動作類指令在那裡一定失敗。這個端點是
+    那條路的另一半，而 GIMBAL 對焦指令正是第一個需要它的東西。
+
+    參數可以是整數，或 `{"f32": 12.5}` —— 後者送的是那個 float 的 IEEE-754
+    位元。`GIMBAL_ExecRelativeFocusDriving` 的 Parameter1 是 float32，送成
+    整數不會報錯，只會驅動約等於零的量，看起來跟被閘門擋掉一模一樣。
+
+    ⚠️ 這裡送出去的東西會讓相機做事。opcode 表已經確認 `0x901D` 是
+    `ClearImageDBAll`。
+    """
+    if request.method == "GET":
+        return web.json_response({
+            "gimbal_opcodes": {k: f"0x{v:04x}"
+                               for k, v in ptp_probe.GIMBAL_OPCODES.items()},
+            "response_codes": {f"0x{k:04x}": v
+                               for k, v in ptp_probe.RESPONSE_CODES.items()},
+        })
+
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "JSON body required"}, status=400)
+
+    opcode = body.get("opcode")
+    if isinstance(opcode, str) and opcode.startswith("0x"):
+        try:
+            opcode = int(opcode, 16)
+        except ValueError:
+            return web.json_response({"error": "malformed hex opcode"}, status=400)
+    if not isinstance(opcode, (str, int)):
+        return web.json_response({"error": "opcode must be a name or a number"},
+                                 status=400)
+
+    params = []
+    for raw in (body.get("params") or []):
+        if isinstance(raw, bool):        # bool 是 int 的子類，會靜靜地變成 0/1
+            return web.json_response({"error": "params must be integers or {\"f32\": n}"},
+                                     status=400)
+        if isinstance(raw, int):
+            params.append(raw)
+        elif isinstance(raw, dict) and "f32" in raw:
+            try:
+                params.append(ptp_probe.f32_bits(raw["f32"]))
+            except (TypeError, ValueError):
+                return web.json_response({"error": f"bad f32 value: {raw['f32']!r}"},
+                                         status=400)
+        else:
+            return web.json_response(
+                {"error": "each param must be an integer or {\"f32\": number}"},
+                status=400)
+
+    # released 狀態也要能送 —— GIMBAL session 跟 ConfigApi 的 API 模式互斥
+    # （實測：API 模式下 0x9401 一律回 0x2003，release 之後才開得起來），
+    # 所以整組 GIMBAL 指令都是在 released 狀態下跑的。
+    cam = state.camera or state.released_camera
+    if cam is None:
+        return web.json_response({"error": "not connected"}, status=503)
+
+    try:
+        out = await worker.call(
+            lambda: ptp_probe.send_raw(cam, opcode, params),
+            priority=Priority.CONTROL, needs_camera=False)
+    except ptp_probe.ProbeError as e:
+        return web.json_response({"error": str(e)}, status=502)
+    except Exception as e:
+        return web.json_response({"error": f"{type(e).__name__}: {e}"}, status=502)
+
+    out["opcode"] = opcode if isinstance(opcode, str) else f"0x{opcode:04x}"
+    out["sent_params"] = [f"0x{p:08x}" for p in params]
+    return web.json_response(out)
+
+
+async def handle_drive_log(request: web.Request) -> web.Response:
+    """取走對焦驅動的逐筆紀錄。取走即清空，所以連續呼叫得到的是增量。"""
+    rows = list(state.drive_log)
+    state.drive_log.clear()
+    return web.json_response({"count": len(rows), "rows": rows})
+
+
+async def handle_capt_status(request: web.Request) -> web.Response:
+    """相機自己回報的拍攝狀態。純讀，錄影中呼叫是安全的。
+
+    存在的理由是反編譯給的線索：`SetCamDataGroupFocus`(0x9032) 的處理器
+    只在 `state[0x220] == 0` 時才真的驅動對焦，否則指令照收、鏡頭不動 ——
+    正是「錄影中控焦失效」的症狀。而 `state[0x220]` 是個 u16，被原樣回報
+    在拍攝狀態的回應裡。
+
+    `CamCaptStatus.CaptStatus` 三個特徵都對得上（Int16ul、語意是拍攝狀態、
+    原樣回給主機），所以**假設**兩者是同一個東西。這個端點是用來測那個假設，
+    順便量出錄影中它到底是幾 —— 那個數字決定 GIMBAL 那條路有沒有解：
+
+        錄影中 == 1 (ShootInProgress)  → GIMBAL 的閘（!= 1）也擋，無軟解
+        錄影中 != 0 且 != 1            → 0x9032 擋、GIMBAL 不擋，有解
+
+    `?image_id=` 可以指定要問哪一筆。狀態是分項目的（見 capture.py），但
+    反編譯讀到的是個全域單例，所以「不分項目都回同一個值」本身就是證據。
+    預設一次問 0 跟 1 兩筆來看得出差別。
+    """
+    cam = state.camera
+    if cam is None:
+        return web.json_response({"error": "not connected"}, status=503)
+
+    raw = request.query.get("image_id")
+    if raw is None:
+        image_ids = [0, 1]
+    else:
+        try:
+            image_ids = [int(raw)]
+        except ValueError:
+            return web.json_response({"error": "image_id must be an integer"},
+                                     status=400)
+
+    out = await worker.call(
+        lambda: {i: recording.capture_status(cam, i) for i in image_ids},
+        priority=Priority.STATUS)
+    return web.json_response({
+        "recording": state.recording,
+        "capt_status": {str(k): v for k, v in out.items()},
+    })
+
+
+#: focusgate 的每個階段，寫入之後等多久還沒動就算「沒動」。
+#: 最遠端到最近端實測 250 ms 走完，1.5 秒是六倍餘裕 —— 到這裡還沒動就
+#: 不是「還在路上」。
+_GATE_SETTLE_S = 1.5
+#: 開始錄影之後等多久才量。太早問會量到轉換中的值，而這個探測整個就是在
+#: 讀那個值。
+_GATE_RECORDING_SETTLE_S = 1.0
+#: 停止錄影之後等多久才量。相機要收尾寫檔，拍攝狀態會在這期間變動。
+_GATE_STOP_SETTLE_S = 1.0
+
+
+async def _gate_sample(label: str, delta: int, control_id: int | None = None) -> dict:
+    """量一次：此刻的拍攝狀態是多少，以及此刻對焦推不推得動。
+
+    「讀位置 + 寫位置」放同一個 job，中間不會被別的 transaction 插進來。
+    之後的輪詢拆成獨立的 job，免得握著相機 1.5 秒把 live view 凍住 ——
+    這段期間沒有別人會動對焦，因為呼叫端已經把 focus_target 清掉了。
+    """
+    cam = state.camera
+
+    def read_and_write():
+        capt = recording.capture_status(cam)
+        # 對照組：一個**沒有資料庫項目**的 slot。CamCaptStatus 是分項目的，
+        # 所以有項目時 slot 0 回的是那一筆的狀態，不是全域的 state[0x220]。
+        # 兩者一起讀才分得出「全域變了」和「只是多了一筆項目」。
+        control = (recording.capture_status(cam, control_id)
+                   if control_id is not None else None)
+        before = get_focus_state(cam).FocusPosition
+        if before is None:
+            return capt, control, None, None
+        # 往還有空間的那一側推。推向已經到底的那一邊會被相機夾回原位，
+        # 看起來跟「指令被擋掉」一模一樣 —— 而那正是這裡要分辨的兩件事。
+        if state.focus_range is None:
+            target = before - delta          # 沒有範圍可查，交給相機自己夾
+        else:
+            lo, hi = state.focus_range
+            target = (before - delta if (before - lo) >= delta
+                      else min(hi, before + delta))
+        set_focus_position(cam, target, bare=True)
+        return capt, control, before, target
+
+    capt, control, before, target = await worker.call(read_and_write,
+                                                      priority=Priority.CONTROL)
+    if before is None:
+        return {"phase": label, "error": "camera did not report a focus position",
+                "capt_status": capt.get("status"),
+                "capt_status_code": capt.get("status_code")}
+
+    after = before
+    deadline = time.monotonic() + _GATE_SETTLE_S
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+        after = await worker.call(lambda: get_focus_state(cam).FocusPosition,
+                                  priority=Priority.STATUS)
+        if after is not None and abs(after - target) <= _POSITION_TOLERANCE:
+            break
+
+    return {
+        "phase": label,
+        "capt_status": capt.get("status"),
+        "capt_status_code": capt.get("status_code"),
+        # 沒有項目的那個 slot 回什麼。跟上面不同就代表上面讀到的是「項目的
+        # 狀態」而不是全域的閘門欄位。
+        "control_slot": control_id,
+        "control_status": (control or {}).get("status"),
+        "control_status_code": (control or {}).get("status_code"),
+        "focus_before": before,
+        "focus_target": target,
+        "focus_after": after,
+        # 「有沒有動」和「有沒有走到」要分開。走到一半被錄影打斷是第三種
+        # 結果，混進「沒動」裡會讓結論錯得很有說服力。
+        "moved": after is not None and abs(after - before) > _POSITION_TOLERANCE,
+        "arrived": after is not None and abs(after - target) <= _POSITION_TOLERANCE,
+    }
+
+
+def _gate_verdict(rows: list) -> dict:
+    """把三個階段的量測翻成「GIMBAL 那條路有沒有解」。"""
+    by = {r["phase"]: r for r in rows}
+    idle, rec, after = by.get("idle", {}), by.get("recording", {}), by.get("after_stop", {})
+    code = rec.get("capt_status_code")
+
+    if not idle.get("moved"):
+        return {"conclusive": False, "verdict": "idle_did_not_move",
+                "detail": "停機狀態下對焦就推不動了，所以錄影中推不動不能歸因於"
+                          "錄影。先確認鏡頭在 MF、位置沒有頂到端點。"}
+    if rec.get("moved"):
+        return {"conclusive": True, "verdict": "not_gated_here",
+                "detail": "錄影中 0x9032 仍然驅動得了對焦 —— 這台機器（或這個"
+                          "韌體、這顆鏡頭）沒有被那道閘擋住，不需要 GIMBAL。"}
+    if code is None:
+        return {"conclusive": False, "verdict": "no_capt_status",
+                "detail": "錄影中對焦確實不動，但讀不到拍攝狀態，沒辦法判斷"
+                          "GIMBAL 的閘會不會一起擋。"}
+    if code == 0:
+        # 閘門是 `state[0x220] == 0 && state[0x7c] == 0` —— 兩個條件。
+        # 0x7c 沒有被回報給主機，所以「狀態讀起來是閒置、對焦卻不動」只會
+        # 是這兩種：回報的狀態根本不是 0x220，或者擋住的是 0x7c。
+        # 兩種都不能從主機這一側分辨，要回 Ghidra 追 0x7c 的寫入者。
+        return {"conclusive": False, "verdict": "state_reads_idle_but_focus_blocked",
+                "detail": "錄影中拍攝狀態回報 0（閒置）而對焦仍然不動。那麼要嘛"
+                          "回報的欄位不是閘門看的那個，要嘛擋住的是閘門的另一半"
+                          "state[0x7c] —— 它不回報給主機，從這一側分辨不出來。"}
+    if code == 1:
+        return {"conclusive": True, "verdict": "gimbal_blocked_too",
+                "detail": "錄影中拍攝狀態 == 1 (ShootInProgress)。GIMBAL 的閘是"
+                          "『!= 1 才驅動』，所以那條路一樣擋。這個方向沒有軟解。"}
+    return {"conclusive": True, "verdict": "gimbal_viable",
+            "detail": f"錄影中拍攝狀態 == {code}，非 0 也非 1。0x9032 的閘"
+                      f"（== 0）擋、GIMBAL 的閘（!= 1）不擋 —— GIMBAL 對焦指令"
+                      f"值得實測。還缺的是它們的 opcode。",
+            "recovered_after_stop": after.get("moved"),
+            "capt_status_after_stop": after.get("capt_status")}
+
+
+async def handle_focus_gate_probe(request: web.Request) -> web.Response:
+    """研究用：量出「錄影中對焦被什麼擋住」，一次跑完三個階段。
+
+    POST /api/probe/focusgate?seconds=4&delta=800
+
+    每個階段都做同一件事 —— 讀拍攝狀態、推一次對焦、看鏡頭動了沒：
+
+        idle        錄影前
+        recording   錄影中
+        after_stop  停止錄影之後
+
+    第三個階段不是湊數的。實測記錄是「錄影中對焦停止回應，**停止錄影也不會
+    恢復**，只有 release + acquire 解得開」（見 set_focus_position 的說明）。
+    如果閘門就是拍攝狀態，那代表停錄之後它停在某個非 0 的完成態等人來清 ——
+    那樣的話光是清掉狀態就能修好「停錄後對焦不回來」，不必動到 GIMBAL。
+
+    ⚠️ 這會真的錄一小段到記憶卡上，而且會把對焦模式切成 MF。
+    """
+    if not state.camera_connected:
+        return web.json_response({"error": "not connected"}, status=503)
+    if state.recording:
+        return web.json_response(
+            {"error": "already recording - stop first", "recording": True},
+            status=409)
+
+    try:
+        seconds = float(request.query.get("seconds", 4))
+        delta = int(request.query.get("delta", 800))
+    except ValueError:
+        return web.json_response({"error": "seconds / delta must be numbers"},
+                                 status=400)
+    # 上限的理由跟 /api/record/clip 一樣：這會寫到使用者的記憶卡上。
+    if not 0 < seconds <= 30:
+        return web.json_response({"error": "seconds must be 0-30"}, status=400)
+    if not 0 < delta <= 20000:
+        return web.json_response({"error": "delta must be 1-20000"}, status=400)
+
+    # 沒有範圍就沒辦法確定往哪一側推得動，而推向端點會被夾回原位、看起來
+    # 跟被擋掉一模一樣。讀不到不算錯，那時退回「往近端推、交給相機夾」。
+    if state.focus_range is None:
+        await refresh_focus_range()
+
+    # 對焦驅動迴圈跟這個探測會搶著寫位置，量出來的東西就不是我們送的了。
+    saved_target, state.focus_target = state.focus_target, None
+    rows: list = []
+    try:
+        # 先確立 MF 並關掉會搶回焦點的子系統。這一筆帶模式旗標，之後全部
+        # bare —— 錄影中改設定正是要避開的事，而閘門的假設是針對位置驅動。
+        def to_mf():
+            pos = get_focus_state(state.camera).FocusPosition
+            set_focus_position(state.camera, pos, bare=False)
+            return pos
+
+        await worker.call(to_mf, priority=Priority.CONTROL)
+        state.known_mf = True
+
+        rows.append(await _gate_sample("idle", delta))
+
+        await worker.call(lambda: recording.start(state.camera, autofocus=False),
+                          priority=Priority.CONTROL)
+        state.recording = True
+        state.recording_started_at = time.monotonic()
+        await broadcast_state({"event": "recording_started"})
+        try:
+            await asyncio.sleep(_GATE_RECORDING_SETTLE_S)
+            rows.append(await _gate_sample("recording", delta))
+            remaining = seconds - (time.monotonic() - state.recording_started_at)
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+        finally:
+            # 不管中間出什麼事都要停錄 —— 留一台還在錄的相機比量不到更糟。
+            await worker.call(lambda: recording.stop(state.camera),
+                              priority=Priority.CONTROL)
+            state.recording = False
+            state.recording_started_at = None
+            await broadcast_state({"event": "recording_stopped"})
+
+        await asyncio.sleep(_GATE_STOP_SETTLE_S)
+        rows.append(await _gate_sample("after_stop", delta))
+    except Exception as e:
+        log.warning(f"focusgate 探測失敗：{type(e).__name__}: {e}")
+        return web.json_response(
+            {"error": f"{type(e).__name__}: {e}", "phases": rows}, status=502)
+    finally:
+        state.focus_target = saved_target
+
+    return web.json_response({
+        "ok": True, "seconds": seconds, "delta": delta,
+        "phases": rows, **_gate_verdict(rows),
+    })
+
+
+def _captgate_verdict(rows: list) -> dict:
+    """把三個階段翻成「回報的拍攝狀態到底是不是那道閘」。"""
+    by = {r["phase"]: r for r in rows}
+    cleared, pending, recleared = (by.get("cleared", {}), by.get("pending", {}),
+                                   by.get("recleared", {}))
+    if not cleared.get("moved"):
+        return {"conclusive": False, "verdict": "idle_did_not_move",
+                "detail": "狀態清乾淨了對焦還是推不動，這樣後面兩個階段沒有"
+                          "對照組。先確認鏡頭在 MF、位置沒有頂到端點。"}
+    if pending.get("moved"):
+        # 這裡分兩種，而分不出來的話會下一個錯得很有說服力的結論。
+        #
+        # CamCaptStatus 是分項目的：slot 0 上有資料庫項目時，讀回的是**那一筆**
+        # 的完成狀態，未必是全域的 state[0x220]。也就是說「拍一張不釋放」造出來
+        # 的非 0，可能根本沒讓全域離開 0 —— 那樣對焦會動是完全一致的，什麼都
+        # 沒被推翻。
+        #
+        # 對照組就是拿來分辨這件事的：一個沒有項目的 slot。它也跟著變成非 0，
+        # 才代表我們真的看到全域動了。
+        ctl = pending.get("control_status_code")
+        if ctl == 0:
+            return {"conclusive": False, "verdict": "entry_status_is_not_the_global",
+                    "detail": "拍攝狀態非 0 而對焦推得動，但沒有項目的對照 slot "
+                              "仍然回報 0 —— 所以那個非 0 是**那一筆資料庫項目**的"
+                              "完成狀態，全域的閘門欄位從頭到尾沒有離開 0。這一輪"
+                              "沒有測到閘門，既沒有證實也沒有推翻。錄影是目前唯一"
+                              "已知能讓全域變動、而且不會產生資料庫項目的方式"
+                              "（檔案要到收工才登錄），所以答案在 focusgate。",
+                    "pending_status": pending.get("capt_status"),
+                    "control_status": pending.get("control_status")}
+        return {"conclusive": True, "verdict": "not_gated_by_capt_status",
+                "detail": "拍攝狀態非 0（連沒有項目的對照 slot 也是），對焦照樣"
+                          "推得動 —— 所以回報給主機的這個欄位不是閘門看的"
+                          "state[0x220]。整條推論鏈的地基不成立，focusgate 的"
+                          "判定也不能採信。",
+                "control_status": pending.get("control_status")}
+    if not recleared.get("moved"):
+        return {"conclusive": False, "verdict": "clearing_did_not_recover",
+                "detail": "清掉之後對焦仍然不動。拍攝狀態確實跟著閘門走的假設"
+                          "沒有被推翻，但還有別的東西卡著 —— 可能是閘門的另一半"
+                          "state[0x7c]（不回報給主機）。"}
+    return {"conclusive": True, "verdict": "capt_status_is_the_gate",
+            "detail": "非 0 時擋、清成 0 之後立刻恢復，而且整段沒有錄影。"
+                      "回報的拍攝狀態就是那道閘 —— focusgate 量到的錄影中數值"
+                      "可以拿來判斷 GIMBAL 那條路。順帶：「停錄後對焦不恢復」"
+                      "只要把狀態清掉就能修，不必等 GIMBAL。",
+            "pending_status": pending.get("capt_status")}
+
+
+async def handle_capt_gate_probe(request: web.Request) -> web.Response:
+    """研究用：驗證「回報的拍攝狀態」就是擋住對焦的那道閘。**不用錄影。**
+
+    POST /api/probe/captgate?delta=800
+
+    focusgate 之後的每一個結論都壓在同一個推論上：反編譯讀到的 `state[0x220]`
+    就是 `CamCaptStatus.CaptStatus`。那是從三個吻合的性質推出來的，不是證明。
+    這個端點用**拍一張靜態照**來測它，走的是一條跟錄影完全無關的路：
+
+        cleared     清乾淨 → 狀態 0    → 對焦應該推得動
+        pending     拍一張不釋放 → 狀態非 0 → 對焦應該被擋
+        recleared   清掉那一筆 → 狀態 0   → 對焦應該立刻恢復
+
+    中間那段擋、清掉就恢復，就是閘門跟著這個欄位走的直接證據。而且它同時
+    示範了「停錄後對焦不恢復」的修法 —— 那個症狀跟這裡是同一件事，只是
+    完成態不同。
+
+    要是 pending 階段對焦照樣推得動，那推論就地作廢，focusgate 的判定也
+    跟著不能採信。這個端點的價值在後面這句。
+
+    ⚠️ 這會按一次快門（不下載、不存檔，檔案留在記憶卡上），並把相機切成 MF。
+    """
+    if not state.camera_connected:
+        return web.json_response({"error": "not connected"}, status=503)
+    if state.recording:
+        return web.json_response(
+            {"error": "cannot run while recording", "recording": True}, status=409)
+    try:
+        delta = int(request.query.get("delta", 800))
+    except ValueError:
+        return web.json_response({"error": "delta must be a number"}, status=400)
+    if not 0 < delta <= 20000:
+        return web.json_response({"error": "delta must be 1-20000"}, status=400)
+
+    if state.focus_range is None:
+        await refresh_focus_range()
+
+    saved_target, state.focus_target = state.focus_target, None
+    rows: list = []
+    image_id = None
+    try:
+        def to_mf_and_clear():
+            pos = get_focus_state(state.camera).FocusPosition
+            set_focus_position(state.camera, pos, bare=False)
+            return capture.release_pending(state.camera)
+
+        await worker.call(to_mf_and_clear, priority=Priority.CONTROL)
+        state.known_mf = True
+        rows.append(await _gate_sample("cleared", delta))
+
+        # fetch=False / release=False：拍完就把那一筆留在資料庫裡不釋放，
+        # 這樣拍攝狀態會停在完成態 —— 正是這裡要造出來的情況。
+        def shoot():
+            _, next_id = capture.pending_range(state.camera)
+            capture.capture(state.camera, save_dir=None, autofocus=False,
+                            fetch=False, release_stale=False, release=False)
+            return next_id
+
+        # 不另外給 timeout：worker 的預設上限已經比 capture 自己的等待寬鬆，
+        # 而這裡沒有下載那一段。
+        image_id = await worker.call(shoot, priority=Priority.CONTROL)
+        # 對照 slot 取剛拍那一筆的下一格 —— 保證沒有項目。
+        rows.append(await _gate_sample("pending", delta,
+                                       control_id=image_id + 1))
+    except Exception as e:
+        log.warning(f"captgate 探測失敗：{type(e).__name__}: {e}")
+        return web.json_response(
+            {"error": f"{type(e).__name__}: {e}", "phases": rows}, status=502)
+    finally:
+        # 留著沒釋放的項目會擋死下一次拍攝（見 GOTCHAS 7），所以不管量到
+        # 哪裡都要清掉。清完再量最後一個階段。
+        if image_id is not None:
+            with suppress(Exception):
+                await worker.call(
+                    lambda: capture.release_pending(state.camera),
+                    priority=Priority.CONTROL)
+        state.focus_target = saved_target
+
+    try:
+        rows.append(await _gate_sample("recleared", delta))
+    except Exception as e:
+        return web.json_response(
+            {"error": f"{type(e).__name__}: {e}", "phases": rows}, status=502)
+
+    return web.json_response({"ok": True, "delta": delta, "image_id": image_id,
+                              "phases": rows, **_captgate_verdict(rows)})
+
+
 async def handle_event_probe(request: web.Request) -> web.Response:
     """研究用：收集相機主動發出的 PTP 事件。
 
@@ -2467,7 +2939,13 @@ def make_app() -> web.Application:
     app.router.add_get("/api/status", handle_status)
     app.router.add_get("/api/probe/ptp", handle_ptp_probe)
     app.router.add_get("/api/probe/events", handle_event_probe)
+    app.router.add_get("/api/probe/drivelog", handle_drive_log)
+    app.router.add_get("/api/probe/captstatus", handle_capt_status)
     app.router.add_post("/api/probe/ptp", handle_ptp_probe)
+    app.router.add_get("/api/probe/send", handle_ptp_send)
+    app.router.add_post("/api/probe/send", handle_ptp_send)
+    app.router.add_post("/api/probe/focusgate", handle_focus_gate_probe)
+    app.router.add_post("/api/probe/captgate", handle_capt_gate_probe)
     app.router.add_get("/api/focus", handle_focus_get)
     app.router.add_post("/api/focus", handle_focus_post)
     app.router.add_get("/api/focus/bounds", handle_focus_bounds)

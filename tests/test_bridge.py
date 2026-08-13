@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import json
 import pathlib
+import struct
 import sys
 import threading
 import types
@@ -1620,6 +1621,451 @@ async def test_choosing_face_detection_turns_pre_af_on():
         finally:
             await runner.cleanup()
     print("✓ 選臉／眼偵測會一併開 Pre-AF，否則相機根本不會去找")
+
+
+@contextlib.contextmanager
+def _fast_focusgate():
+    """把 focusgate 的等待時間縮到測試尺度。
+
+    真機上那些秒數是必要的（相機要時間進入錄影狀態、馬達要時間走），但這裡
+    的假相機是同步的，照著等只是讓測試慢四秒。
+    """
+    saved = (B._GATE_SETTLE_S, B._GATE_RECORDING_SETTLE_S, B._GATE_STOP_SETTLE_S)
+    B._GATE_SETTLE_S, B._GATE_RECORDING_SETTLE_S, B._GATE_STOP_SETTLE_S = 0.15, 0.05, 0.05
+    try:
+        yield
+    finally:
+        B._GATE_SETTLE_S, B._GATE_RECORDING_SETTLE_S, B._GATE_STOP_SETTLE_S = saved
+
+
+async def _run_focusgate(base, session):
+    resp = await session.post(f"{base}/api/probe/focusgate?seconds=0.1&delta=800")
+    body = await resp.json()
+    assert resp.status == 200, body
+    return body, {r["phase"]: r for r in body["phases"]}
+
+
+async def test_focusgate_reads_out_the_state_that_blocks_focus():
+    """反編譯說 0x9032 的對焦驅動被一個狀態值閘掉，那就把那個值量出來。
+
+    這條測試釘的是「探測本身量得準」，不是「真機的值是多少」—— 後者還沒
+    量到，正是這個端點存在的理由。假相機照反編譯讀到的閘門行為：拍攝狀態
+    非 0 時位置寫入照收、鏡頭不動。
+
+    停止錄影之後仍然不動也要測到。實測記錄是「停錄也不恢復，只有 release +
+    acquire 解得開」，而如果閘門真的是拍攝狀態，那就是因為它停在某個非 0 的
+    完成態 —— 那樣的話清掉狀態就能修，不必動到 GIMBAL。
+    """
+    from sigma_ptpy.enum import CaptStatus
+    reset()
+    B.state.focus_range = (5974, 11116)
+    CAM.position = 8000
+    CAM.focus_gated_by_capt_status = True
+    CAM.recording_capt_status = CaptStatus.MovieGenCompleted   # 非 0 也非 1
+
+    with _fast_focusgate():
+      async with running_worker():
+        runner = web.AppRunner(B.make_app())
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            async with aiohttp.ClientSession() as session:
+                body, phase = await _run_focusgate(base, session)
+        finally:
+            await runner.cleanup()
+
+    assert phase["idle"]["moved"], f"停機狀態下就推不動，這樣量不出結論：{phase['idle']}"
+    assert not phase["recording"]["moved"], f"錄影中不該推得動：{phase['recording']}"
+    assert phase["recording"]["capt_status"] == "MovieGenCompleted", phase["recording"]
+    assert phase["recording"]["capt_status_code"] == CaptStatus.MovieGenCompleted.value
+
+    # 停錄之後仍然不動 —— 閘門看的是狀態值，不是「錄影中與否」
+    assert not phase["after_stop"]["moved"], \
+        f"假相機沒有重現「停錄也不恢復」，那條測試就白測了：{phase['after_stop']}"
+
+    assert body["verdict"] == "gimbal_viable", body
+    assert body["conclusive"] is True, body
+    assert body["recovered_after_stop"] is False, body
+
+    # 探測不能留下副作用：相機還在錄，或驅動迴圈的待辦被清掉了
+    assert B.state.recording is False, "探測結束時相機還在錄影"
+    assert B.state.focus_target is None, B.state.focus_target
+    print(f"✓ focusgate 量出擋住對焦的狀態值："
+          f"{phase['recording']['capt_status']}，判定 {body['verdict']}")
+
+
+async def test_focusgate_says_so_when_there_is_no_soft_fix():
+    """GIMBAL 的閘是「!= 1 才驅動」。錄影中剛好是 1 的話，那條路一樣擋。
+
+    這是必須講出來的壞消息。少了這個分支，探測只會在「有解」時說話，而在
+    「無解」時看起來像量測失敗 —— 那會讓人繼續往一條死路上找 opcode。
+    """
+    from sigma_ptpy.enum import CaptStatus
+    reset()
+    B.state.focus_range = (5974, 11116)
+    CAM.position = 8000
+    CAM.focus_gated_by_capt_status = True
+    CAM.recording_capt_status = CaptStatus.ShootInProgress     # == 1
+
+    with _fast_focusgate():
+      async with running_worker():
+        runner = web.AppRunner(B.make_app())
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            async with aiohttp.ClientSession() as session:
+                body, phase = await _run_focusgate(base, session)
+        finally:
+            await runner.cleanup()
+
+    assert not phase["recording"]["moved"], phase["recording"]
+    assert body["verdict"] == "gimbal_blocked_too", body
+    assert body["conclusive"] is True, body
+    assert "沒有軟解" in body["detail"], body
+    print("✓ 錄影中狀態 == 1 時，focusgate 直說 GIMBAL 那條路也擋")
+
+
+async def test_focusgate_refuses_to_conclude_when_focus_was_already_stuck():
+    """停機狀態下就推不動的話，錄影中推不動不能歸因於錄影。
+
+    這是最容易產生假結論的一種跑法：鏡頭在 AF、或位置頂到端點，於是每個
+    階段都「沒動」，而報告會很有說服力地說錄影擋住了對焦。
+    """
+    from sigma_ptpy.enum import CaptStatus
+    reset()
+    B.state.focus_range = (5974, 11116)
+    CAM.position = 8000
+    CAM.focus_gated_by_capt_status = True
+    CAM.status0 = CaptStatus.ImageDataStorageCompleted   # 一開始就不是 Cleared
+
+    with _fast_focusgate():
+      async with running_worker():
+        runner = web.AppRunner(B.make_app())
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            async with aiohttp.ClientSession() as session:
+                body, phase = await _run_focusgate(base, session)
+        finally:
+            await runner.cleanup()
+
+    assert not phase["idle"]["moved"], phase["idle"]
+    assert body["conclusive"] is False, body
+    assert body["verdict"] == "idle_did_not_move", body
+    print("✓ 停機就推不動時，focusgate 拒絕下結論")
+
+
+async def test_focusgate_does_not_claim_a_win_when_the_state_reads_idle():
+    """狀態回報 0 而對焦仍然不動 —— 這種情況不能算「GIMBAL 可行」。
+
+    閘門是兩個條件：`state[0x220] == 0 && state[0x7c] == 0`。0x7c 不回報給
+    主機，所以從這一側看，「讀到 0 卻不動」要嘛是回報的欄位不是 0x220，
+    要嘛是被 0x7c 擋的 —— 兩種都還沒有結論，而 `!= 1 就是可行` 會把它們
+    誤判成好消息。
+    """
+    from sigma_ptpy.enum import CaptStatus
+    reset()
+    B.state.focus_range = (5974, 11116)
+    CAM.position = 8000
+    # 狀態回報 Cleared，但對焦就是不動 —— 模擬「擋住的是沒被回報的那一半」
+    CAM.recording_capt_status = CaptStatus.Cleared
+    CAM.focus_gated_by_capt_status = False
+
+    original = CAM.__class__.capt_status_code
+
+    with _fast_focusgate():
+      async with running_worker():
+        runner = web.AppRunner(B.make_app())
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        # 錄影中一律吞掉位置，不管狀態回報什麼
+        real_set = sys.modules["sigma_fp_focus"].set_focus_position
+
+        def gated(c, position, bare=False):
+            if c.recording:
+                c.dropped_log.append(position)
+                return
+            real_set(c, position, bare=bare)
+
+        sys.modules["sigma_fp_focus"].set_focus_position = gated
+        B.set_focus_position = gated
+        try:
+            async with aiohttp.ClientSession() as session:
+                body, phase = await _run_focusgate(base, session)
+        finally:
+            sys.modules["sigma_fp_focus"].set_focus_position = real_set
+            B.set_focus_position = real_set
+            await runner.cleanup()
+
+    assert CAM.__class__.capt_status_code is original     # 沒有被測試改壞
+    assert phase["recording"]["capt_status_code"] == 0, phase["recording"]
+    assert not phase["recording"]["moved"], phase["recording"]
+    assert body["verdict"] == "state_reads_idle_but_focus_blocked", body
+    assert body["conclusive"] is False, body
+    assert "state[0x7c]" in body["detail"], body
+    print("✓ 狀態讀到 0 卻推不動時，focusgate 不當成好消息")
+
+
+def test_captgate_verdicts_cover_every_shape_of_result():
+    """判定函式的四個分支，直接測。
+
+    其中 `capt_status_is_the_gate` **這台機器走不到** —— 拍靜態照只產生一筆
+    資料庫項目，全域不動（見下一條測試）。留著這個分支是因為判定要能表達
+    「真的發生時該怎麼說」，但它在這台 fp 上是死路，所以用單元測試釘，
+    不假裝有一條真機跑得出來的路徑。
+    """
+    def rows(cleared, pending, control, recleared):
+        return [{"phase": "cleared", "moved": cleared},
+                {"phase": "pending", "moved": pending,
+                 "control_status_code": control, "capt_status": "ImageGenCompleted"},
+                {"phase": "recleared", "moved": recleared}]
+
+    v = B._captgate_verdict(rows(False, False, 0, False))
+    assert v["verdict"] == "idle_did_not_move" and v["conclusive"] is False, v
+
+    # 真機 2026-08-13 量到的形狀：對照 slot 還是 0 → 沒測到閘門
+    v = B._captgate_verdict(rows(True, True, 0, True))
+    assert v["verdict"] == "entry_status_is_not_the_global", v
+    assert v["conclusive"] is False, v
+
+    # 對照 slot 也非 0 才算真的推翻
+    v = B._captgate_verdict(rows(True, True, 5, True))
+    assert v["verdict"] == "not_gated_by_capt_status" and v["conclusive"] is True, v
+
+    v = B._captgate_verdict(rows(True, False, 5, True))
+    assert v["verdict"] == "capt_status_is_the_gate" and v["conclusive"] is True, v
+
+    v = B._captgate_verdict(rows(True, False, 5, False))
+    assert v["verdict"] == "clearing_did_not_recover" and v["conclusive"] is False, v
+    print("✓ captgate 的四種判定各自說對話")
+
+
+async def test_captgate_does_not_mistake_an_entry_status_for_the_global():
+    """真機 2026-08-13 跑出來的那一種結果，釘死成測試。
+
+    拍一張不釋放：slot 0 回 `ImageGenCompleted`(5)、對焦照樣推得動。看起來
+    像推翻了「回報的狀態就是閘門」—— 但沒有項目的對照 slot 仍然回報 0，
+    也就是全域從頭到尾沒離開過 0。**這一輪根本沒測到閘門。**
+
+    這個分支不存在的話，這個端點會拿一個沒有測到的東西宣告推翻，而下一步
+    （回 Ghidra 改追別的）會建立在一個假結論上。
+    """
+    reset()
+    B.state.focus_range = (5974, 11116)
+    CAM.position = 8000
+    CAM.focus_gated_by_capt_status = True         # 閘門開著也不影響 —— 全域是 0
+
+    with _fast_focusgate():
+      async with running_worker():
+        runner = web.AppRunner(B.make_app())
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            async with aiohttp.ClientSession() as session:
+                body = await (await session.post(
+                    f"{base}/api/probe/captgate?delta=800")).json()
+        finally:
+            await runner.cleanup()
+
+    phase = {r["phase"]: r for r in body["phases"]}
+    assert phase["pending"]["capt_status_code"] == 5, phase["pending"]
+    assert phase["pending"]["control_status_code"] == 0, \
+        f"對照 slot 也非 0 的話，這個測試測的就不是它要測的東西：{phase['pending']}"
+    assert phase["pending"]["moved"], phase["pending"]
+    assert body["verdict"] == "entry_status_is_not_the_global", body
+    assert body["conclusive"] is False, body
+    print("✓ captgate 分得出「多了一筆項目」和「全域變了」，不拿前者宣告推翻")
+
+
+async def test_captgate_says_so_when_the_inference_is_refuted():
+    """全域真的非 0 了，對焦還是照樣動 —— 這才是真的推翻。
+
+    這是這個端點真正的價值：它有能力否定自己的前提。少了這個分支，整套
+    量測只會確認想要的答案。
+    """
+    from sigma_ptpy.enum import CaptStatus
+    reset()
+    B.state.focus_range = (5974, 11116)
+    CAM.position = 8000
+    CAM.focus_gated_by_capt_status = False        # 閘門不看這個欄位
+    # 全域也非 0 —— 連沒有項目的對照 slot 都跟著變
+    CAM.global_capt_status = CaptStatus.ImageGenCompleted
+
+    with _fast_focusgate():
+      async with running_worker():
+        runner = web.AppRunner(B.make_app())
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            async with aiohttp.ClientSession() as session:
+                body = await (await session.post(
+                    f"{base}/api/probe/captgate?delta=800")).json()
+        finally:
+            await runner.cleanup()
+
+    phase = {r["phase"]: r for r in body["phases"]}
+    assert phase["pending"]["capt_status_code"] != 0, phase["pending"]
+    assert phase["pending"]["control_status_code"] != 0, \
+        f"對照 slot 沒跟著非 0 的話，這就不算推翻：{phase['pending']}"
+    assert phase["pending"]["moved"], phase["pending"]
+    assert body["verdict"] == "not_gated_by_capt_status", body
+    assert "地基不成立" in body["detail"], body
+    print("✓ captgate 推翻得了自己的前提，而且會說 focusgate 因此不可採信")
+
+
+async def test_send_reaches_the_gimbal_commands_and_names_the_response():
+    """no-data 指令走得出去，GIMBAL 的名字認得，回應碼翻得出人話。
+
+    `/api/probe/ptp` 等資料相位，所以動作類指令在那裡一定失敗 —— 這個專案
+    先前那次全掃就是這樣把 0x9038（真實存在的寫入指令）記成空號。
+    """
+    reset()
+    async with running_worker():
+        runner = web.AppRunner(B.make_app())
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            async with aiohttp.ClientSession() as session:
+                listing = await (await session.get(f"{base}/api/probe/send")).json()
+                assert listing["gimbal_opcodes"][
+                    "GIMBAL_ExecRelativeFocusDriving"] == "0x9411", listing
+
+                # session 沒開就驅動 → 0x2003，而且要說得出那是什麼意思
+                body = await (await session.post(f"{base}/api/probe/send", json={
+                    "opcode": "GIMBAL_ExecRelativeFocusDriving",
+                    "params": [{"f32": 12.5}, 0]})).json()
+                assert body["response_code"] == 0x2003, body
+                assert "session" in body["meaning"].lower(), body
+
+                # Open 有資料相位，走的是 /api/probe/ptp 而不是這裡 ——
+                # 從這裡送會被擋，見 test_send_refuses_commands_that_have_a
+                # _data_phase。測試直接把 session 撥開。
+                CAM.gimbal_session = True
+
+                body = await (await session.post(f"{base}/api/probe/send", json={
+                    "opcode": "GIMBAL_ExecRelativeFocusDriving",
+                    "params": [{"f32": 12.5}, 0]})).json()
+                assert body["response_code"] == 0x2001, body
+        finally:
+            await runner.cleanup()
+
+    op, params = [r for r in CAM.mesg_log if r[0] == 0x9411][-1]
+    # Parameter1 是 float32 的位元，不是整數。12.5 → 0x41480000
+    assert params == [0x41480000, 0], params
+    assert struct.unpack("<f", struct.pack("<I", params[0]))[0] == 12.5
+    print("✓ send 送得出 no-data 指令，f32 參數照位元送，回應碼翻得出意思")
+
+
+def test_send_refuses_commands_that_have_a_data_phase():
+    """實機事故換來的：拿 no-data 的路送一個有資料相位的指令會把相機弄掉線。
+
+    `SigmaCloseApplication` 看起來像個乾淨的無資料指令，實際上 sigma-ptpy
+    送它會附 10 bytes 的 payload。用 mesg() 送 → 相機等一個不會來的資料相位
+    → USBTimeoutError → 掉線，bridge 再也連不回去，只能重啟。
+    """
+    import ptp_probe
+
+    class Boom:
+        _session = 1
+        _transaction = 1
+        def mesg(self, ptp):
+            raise AssertionError(f"不該送出去：{ptp.OperationCode}")
+
+    for op in ("SigmaCloseApplication", "SigmaSetCamDataGroupFocus",
+               "SigmaGetCamDataGroup1", "SigmaConfigApi",
+               "GIMBAL_OpenApplication", 0x9401):
+        try:
+            ptp_probe.send_raw(Boom(), op)
+        except ptp_probe.ProbeError as e:
+            assert "資料相位" in str(e), (op, str(e))
+        else:
+            raise AssertionError(f"{op} 沒有被擋下")
+
+    # 真正的 no-data 指令要照樣過得去
+    class Fine(Boom):
+        def mesg(self, ptp):
+            return types.SimpleNamespace(ResponseCode=0x2001, Parameter=[])
+    assert ptp_probe.send_raw(
+        Fine(), "GIMBAL_ExecRelativeFocusDriving",
+        [ptp_probe.f32_bits(1.0), 0])["response_code"] == 0x2001
+    print("✓ 有資料相位的指令送不出去，no-data 的照樣通")
+
+
+def test_response_codes_survive_being_named():
+    """ptpy 認得的回應碼回的是**字串**，不是數字。
+
+    真機第一次跑就踩到：0x2003 變成 "SessionNotOpen"，而只接受 int 的話
+    response_code 靜靜地變成 None —— 那正是這個端點唯一的產出。
+    """
+    import ptp_probe
+    assert ptp_probe._response_number("SessionNotOpen") == 0x2003
+    assert ptp_probe._response_number("AccessDenied") == 0x200F
+    assert ptp_probe._response_number(0x2001) == 0x2001
+    assert ptp_probe._response_number("NotAnEnumMember") is None
+    assert ptp_probe._response_number(None) is None
+    print("✓ 回應碼不管回名字還是數字都轉得出號碼")
+
+
+async def test_send_refuses_params_it_cannot_encode():
+    """參數型別錯不能默默通過。
+
+    整數 1 的位元當 float 讀是 1.4e-45 —— 驅動量約等於零，看起來跟閘門
+    擋下一模一樣。這種錯要在送出去之前擋。
+    """
+    reset()
+    async with running_worker():
+        runner = web.AppRunner(B.make_app())
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            async with aiohttp.ClientSession() as session:
+                for bad in ([1.5], [True], ["12"], [{"nope": 1}]):
+                    resp = await session.post(f"{base}/api/probe/send",
+                                              json={"opcode": "0x9411", "params": bad})
+                    assert resp.status == 400, f"{bad} 沒被擋下：{await resp.text()}"
+                resp = await session.post(f"{base}/api/probe/send",
+                                          json={"opcode": "0x9411", "params": [0]*6})
+                assert resp.status == 502, await resp.text()
+                assert "5" in (await resp.json())["error"]
+        finally:
+            await runner.cleanup()
+    assert not CAM.mesg_log, f"被擋下的參數還是送出去了：{CAM.mesg_log}"
+    print("✓ send 擋掉編碼不出來的參數，沒有一筆漏到相機上")
+
+
+async def test_capt_status_is_a_plain_read():
+    """拍攝狀態端點只讀，而且要問得出「不同項目回的是不是同一個值」。
+
+    反編譯讀到的是個全域單例，而這台相機的實測記錄說狀態是分項目的。
+    兩者哪個對還沒查清楚，所以預設一次問兩筆讓差別看得見。
+    """
+    reset()
+    async with running_worker():
+        request = types.SimpleNamespace(query={})
+        resp = await B.handle_capt_status(request)
+        body = json.loads(resp.body.decode())
+
+    assert set(body["capt_status"]) == {"0", "1"}, body
+    assert body["capt_status"]["0"]["status"] == "Cleared", body
+    assert body["recording"] is False, body
+    assert "snap:StartRecMovie" not in [c[0] for c in CAM.calls], "純讀端點動了相機狀態"
+    print("✓ 拍攝狀態端點只讀，而且一次問兩筆")
 
 
 if __name__ == "__main__":
