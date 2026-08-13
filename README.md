@@ -18,6 +18,26 @@ Not playing? [docs/demo.mp4](docs/demo.mp4)*
 
 ---
 
+> ### Status: research instrument, not a dependency
+>
+> This was built to feed an autofocus system — live view in, focus positions
+> out. **It cannot do that job, and the camera is the reason.** Focus commands
+> sent through the tethering API are silently ignored while recording; the
+> firmware gates them behind an idle capture state on purpose. There is a second
+> entry point that works mid-take, and its session is mutually exclusive with the
+> one this bridge holds open.
+>
+> So the autofocus work moved off it entirely — image over HDMI, control over the
+> gimbal command set. **Neither path goes through this server.**
+>
+> It still does everything below, and does it well; nothing here is broken. But
+> it is no longer on anyone's product path, and it should not be treated as a
+> runtime dependency. What outlived it is
+> [the protocol documentation](#what-outlived-it) and the probes that produced
+> it. [The full autopsy](#why-it-is-not-the-plan-any-more).
+
+---
+
 ## Run it
 
 **1.** Download `sigma-fp-bridge-v0.1.1-macos-arm64` from [**Releases**](../../releases).
@@ -100,6 +120,74 @@ reported rather than accepted.
   open an issue.
 - **UHD 12-bit CinemaDNG is not reachable** over USB
   ([why](docs/PROTOCOL.md#what-is-not-reachable)).
+
+---
+
+## Why it is not the plan any more
+
+The goal was never HTTP control of a camera. It was a focus-pulling AI: watch the
+frame, decide where focus belongs, drive the lens. This server was the plumbing
+for that, and every measured fact below is why the plumbing got routed around.
+
+**Focus cannot be driven through the tethering API while recording.** Commands
+are acknowledged and dropped — no error, focus state reports idle, mode flags all
+correct, lens does not move. Stopping the take does not restore it; only release
+and re-acquire does. Decompiling the firmware showed why: the `0x9032` handler
+only reaches the focus driver from an idle capture state. It is deliberate. A
+tethered app pulls focus while the camera sits still; during a take the fp
+expects focus to belong to its own AF or to the lens ring.
+
+**A second entry point does work mid-take.** `GIMBAL_ExecAbsoluteFocusDriving`
+(`0x9412`) drives the same motor, in the same coordinate space — asked
+4000/12000/8000, read back 4000/11999/8000 — and it drives during a genuine take,
+measured, with the clip confirmed on the card. It carries a looser gate because
+it exists for follow-focus rigs, which pull focus while recording by definition.
+
+**But its session is mutually exclusive with this one.** With the tethering API
+active, all sixteen gimbal commands answer `0x2003`. Inside a gimbal session, the
+entire `0x90xx` family answers with zero bytes: no live view, no settings, no
+focus mode or area, no image transfer. Both sessions lock the physical controls.
+Switching between them costs about 750 ms — far too slow to interleave with a
+33 ms frame interval, and `CloseApplication` may well stop the take.
+
+That left a straight choice: live view *or* focus during recording. Never both.
+
+**So the autofocus system took the image from elsewhere.** HDMI capture instead
+of live view, gimbal commands instead of this API. At which point neither leg of
+the loop touches this server.
+
+**And the last reason to keep it dissolved too.** Setup was the remaining
+argument — exposure, format, frame rate all need the tethering API. But a gimbal
+session leaves the user's own camera settings alone, so setup happens on the body
+where the operator already is. The one thing that genuinely looked API-only, the
+lens focus range from `GetCamCanSetInfo5`, turns out to be reachable by driving
+to each limit and reading back what the firmware clamps to.
+
+Zero dependency, not "mostly redundant".
+
+### What outlived it
+
+The server was the disposable part. These are not:
+
+| | |
+|---|---|
+| **[docs/PROTOCOL.md](docs/PROTOCOL.md)** | The camera's protocol, measured — including the firmware's own 71-command table, the gimbal set, and the focus gate |
+| **[docs/GOTCHAS.md](docs/GOTCHAS.md)** | The traps, each one paid for |
+| `ptp_probe.py` | Raw opcode probing, both data phases, with the guard that stops the wrong one taking the camera off the bus |
+| `sigma_fp_focus.open_camera` | USB backend selection, the libusb fallback, taking the device from `ptpcamerad` |
+| `tests/fake_camera.py` | Every measured camera behaviour, including the ones that surprised us |
+
+Read PROTOCOL.md's provenance tags before trusting anything: **[M]** measured on
+the body, **[D]** read out of the firmware, **[?]** inferred and not verified.
+That distinction exists because an untagged inference in an earlier draft turned
+out to be wrong.
+
+### What it is still good for
+
+Nothing here regressed. If you want HTTP control of an fp — tethered stills,
+settings, live view, recording, protocol research — this does that, and the
+probe endpoints make the next round of reverse-engineering cheap. It just is not
+the thing that pulls focus during a take.
 
 ---
 

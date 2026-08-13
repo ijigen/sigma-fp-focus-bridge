@@ -1,5 +1,16 @@
 # HTTP and WebSocket API
 
+> **This server is a research instrument, not a dependency.** Everything below
+> works, but `POST /api/focus` **cannot drive the lens while the camera is
+> recording** — the firmware gates the tethering API's focus path behind an idle
+> capture state, deliberately. The entry point that does work mid-take belongs to
+> a session that cannot coexist with this one, so the focus-pulling work this
+> server was built for moved off it entirely.
+>
+> Read [the autopsy](../README.md#why-it-is-not-the-plan-any-more) before
+> building on this. If you want HTTP control of an fp for stills, settings, live
+> view or protocol research, you are in the right place.
+
 **This API is this project's own design**, not Sigma's. It is a layer over the
 camera's PTP protocol, which is [documented separately](PROTOCOL.md). Everything
 the browser page does, it does through this — nothing here is private to the UI.
@@ -226,6 +237,24 @@ viable over a one-transaction bus.
 [the trap](GOTCHAS.md#10-a-position-write-forces-mf)).
 `POST /api/focus/mode` is the way back.
 
+> ### It does nothing while recording
+>
+> Measured, and not a bug in this server. The camera acknowledges the write,
+> reports focus state idle, keeps every mode flag correct, and does not move the
+> lens. Stopping the take does not restore it — only release and re-acquire does.
+> The `0x9032` handler only reaches the focus driver from an idle capture state.
+>
+> `GIMBAL_ExecAbsoluteFocusDriving` (`0x9412`) drives the same motor in the same
+> coordinate space and does work mid-take, but its session cannot coexist with
+> the one this server holds: inside it there is no live view, no settings, and no
+> body controls. See
+> [the gate](PROTOCOL.md#the-focus-drive-is-gated-on-the-capture-state),
+> [the GIMBAL family](PROTOCOL.md#the-gimbal-family) and
+> [the trade-off](PROTOCOL.md#the-trade-off-this-leaves).
+>
+> **This endpoint is not a focus-pulling interface for a take.** It is one for a
+> camera that is sitting still.
+
 ### `GET /api/focus/bounds`
 
 The coordinate space and the available options, all from the camera:
@@ -443,6 +472,45 @@ what makes scanning undocumented opcodes possible.
 > Sending unknown opcodes can leave the camera in a state only a power cycle
 > clears. `SigmaGetPartialMovieFile` during recording is blocked here for that
 > reason.
+>
+> **`0x9101`–`0x910A` is worse than that.** It is the camera's service and
+> calibration mode — `SaveAdjustmentData`, `SetCamAdjustmentStatus`,
+> `ResetCommand`. Those write per-body factory data, and nothing suggests a power
+> cycle undoes it. Not blocked here, because a blocklist would imply the rest is
+> safe. [Why](PROTOCOL.md#api-mode-is-one-mode-among-several).
+
+### `GET` / `POST /api/probe/send`
+
+Sends a PTP command that has **no data phase**. `/api/probe/ptp` waits for data,
+so action commands always fail there — that is how the earlier scan recorded
+`0x9038` (`SetCamDataGroupGPS`, a real write command) as a dead slot.
+
+```bash
+curl http://localhost:1025/api/probe/send        # GIMBAL opcodes + response codes
+
+curl -X POST http://localhost:1025/api/probe/send \
+  -H 'Content-Type: application/json' \
+  -d '{"opcode": "GIMBAL_OpenApplication"}'
+
+curl -X POST http://localhost:1025/api/probe/send \
+  -H 'Content-Type: application/json' \
+  -d '{"opcode": "GIMBAL_ExecRelativeFocusDriving", "params": [{"f32": 12.5}, 0]}'
+```
+
+A parameter may be an integer, or `{"f32": n}` to send that float's IEEE-754
+bits. `0x9411` reads Parameter1 as a float32; passing `1` instead sends
+`1.4e-45`, a drive of roughly zero, which is indistinguishable from the gate
+refusing. Anything that cannot be encoded is rejected before it reaches the
+camera.
+
+Replies carry `response_code` and a plain-language `meaning`: `0x2001` OK,
+`0x2003` GIMBAL session not open, `0x200F` gate refused, `0x2019` failed.
+
+> ⚠️ These commands make the camera *do* things. The firmware's own table
+> confirms `0x901D` is `ClearImageDBAll`.
+
+See [the GIMBAL family](PROTOCOL.md#the-gimbal-family) for the full command set
+and the session order.
 
 ### `GET /api/dump/{which}`
 
@@ -462,3 +530,84 @@ recording.
 
 This body appears never to emit events — verified with a stills capture as a
 control.
+
+### `GET /api/probe/captstatus`
+
+The camera's own capture state. A plain read, safe during recording.
+
+```bash
+curl 'http://localhost:1025/api/probe/captstatus'            # asks slots 0 and 1
+curl 'http://localhost:1025/api/probe/captstatus?image_id=0'
+```
+
+It has a specific job: a decompile of the fp firmware shows the focus drive
+inside `SetCamDataGroupFocus` (`0x9032`) gated on a `u16` in the capture-state
+singleton, and that same `u16` is handed back to the host verbatim. Non-zero →
+the command is ACKed and the lens does not move, which is exactly the symptom
+this project measured during recording. `CamCaptStatus.CaptStatus` matches on
+all three counts (`Int16ul`, means capture state, returned verbatim), so the
+working assumption is that they are the same field.
+
+Two slots are read by default because the decompile found a **global** while
+this project measured the status as **per-entry** — reading both is what makes
+the difference visible. Slot 0 is the one that behaves like the global: it holds
+the previous shot's completion status, which is why `capture.wait_until_done`
+refuses to poll it. See [the gate in PROTOCOL.md](PROTOCOL.md#the-focus-drive-is-gated-on-the-capture-state).
+
+### `POST /api/probe/captgate`
+
+Tests whether that reported status really is the gate — **without recording
+anything**, and without needing any gimbal opcode.
+
+```bash
+curl -X POST 'http://localhost:1025/api/probe/captgate?delta=800'
+```
+
+> ⚠️ This fires the shutter once. The file stays on the card; nothing is
+> downloaded or saved. The camera is left in MF.
+
+| phase | what it does | expected if the inference holds |
+|---|---|---|
+| `cleared` | release everything → status 0 | focus moves |
+| `pending` | shoot a still, leave the entry unreleased → status non-zero | focus blocked |
+| `recleared` | release it → status 0 | focus moves again |
+
+| `verdict` | meaning |
+|---|---|
+| `capt_status_is_the_gate` | blocked while non-zero, recovered on clear, no recording anywhere near it. The inference holds — and clearing the status is a fix for focus not recovering after a take. |
+| `not_gated_by_capt_status` | focus drove while the status was non-zero. The reported field is not the gate, and `focusgate`'s verdict cannot be trusted either. |
+| `clearing_did_not_recover` | still blocked after clearing. Nothing refuted, but something else is holding it — possibly `state[0x7c]`, the half of the gate that is not reported. `conclusive: false` |
+| `idle_did_not_move` | focus was stuck before the test started. No control group. `conclusive: false` |
+
+Run this **before** `focusgate`: it is cheaper, it fires no take, and it decides
+whether `focusgate`'s answer means anything.
+
+### `POST /api/probe/focusgate`
+
+Runs the whole measurement: reads the capture state and tries to drive focus
+**before recording, during recording, and after the take stops**.
+
+```bash
+curl -X POST 'http://localhost:1025/api/probe/focusgate?seconds=4&delta=800'
+```
+
+> ⚠️ This records a short take onto the card and forces the camera into MF.
+
+The third phase is not padding. Focus not recovering when the take ends — only
+release + acquire clears it — is the measured behaviour, and if the gate really
+is the capture state, then it is stuck at a non-zero completion value waiting to
+be cleared. That would be fixable without going near the gimbal commands.
+
+The reply carries the per-phase rows and a `verdict`:
+
+| `verdict` | meaning |
+|---|---|
+| `gimbal_viable` | recording state is neither 0 nor 1 — `0x9032` is gated out, the gimbal path is not. Worth testing. |
+| `gimbal_blocked_too` | recording state is 1 — the gimbal gate (`!= 1`) blocks as well. No fix in this direction. |
+| `not_gated_here` | focus drove during recording anyway. This body is not gated. |
+| `state_reads_idle_but_focus_blocked` | the status reads 0 and focus still does not move. Either the reported field is not the gate, or the blocker is `state[0x7c]` — the half of the gate the camera does not report. Not decidable from the host. `conclusive: false` |
+| `idle_did_not_move` | focus was already stuck before recording, so nothing here is attributable to recording. `conclusive: false`. |
+
+That last row is the one that stops a confident wrong answer: with the lens in
+AF, or the position already against an end stop, every phase reports "did not
+move" and the report reads like proof that recording is to blame.

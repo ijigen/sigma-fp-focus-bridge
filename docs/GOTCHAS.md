@@ -218,6 +218,20 @@ PTP returns OK. Nothing changes. No error anywhere.
 | `DMFPos` | focus area is not `OnePointSelection` |
 | `FaceEyeAF`, `FocusArea` | focus mode is MF |
 | `FocusMode = AF_C` | body is in CINE |
+| `FocusPosition` | recording, and *still* after the take ends — only release + acquire clears it |
+
+That last one is not a settings quirk, and no amount of retrying fixes it. The
+`0x9032` handler only reaches the focus driver from an idle capture state;
+everything else is acknowledged and dropped.
+
+**There is a second focus entry point that is not blocked this way.**
+`GIMBAL_ExecAbsoluteFocusDriving` (`0x9412`) drives the same motor, in the same
+coordinate space, and it works mid-take — measured. The catch is that its session
+is mutually exclusive with API mode, so you give up live view, every setting, and
+the body controls for the duration.
+[The gate](PROTOCOL.md#the-focus-drive-is-gated-on-the-capture-state) ·
+[the GIMBAL family](PROTOCOL.md#the-gimbal-family) ·
+[the trade-off](PROTOCOL.md#the-trade-off-this-leaves).
 
 **Read back and compare after every write.** And canonicalise first — a value
 written as `12` reads back as `'FovClassicYellow'`, and comparing those two

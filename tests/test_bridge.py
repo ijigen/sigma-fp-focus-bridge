@@ -1461,12 +1461,21 @@ async def test_http_endpoints():
 
 
 async def main():
+    import inspect
     import logging
     logging.basicConfig(level=logging.ERROR)
+    ran = 0
     for name, fn in sorted(globals().items()):
-        if name.startswith("test_"):
-            await fn()
-    print("\ntest_bridge 全部通過")
+        if not name.startswith("test_"):
+            continue
+        # 同步和非同步的測試都要能跑。這裡原本無條件 await，於是第一條同步
+        # 測試（判定函式那種純邏輯的）一加進來就讓整個檔案在中途爆掉，而且
+        # 錯誤訊息是 "NoneType can't be used in 'await'"，看不出是誰。
+        result = fn()
+        if inspect.isawaitable(result):
+            await result
+        ran += 1
+    print(f"\ntest_bridge 全部通過（{ran} 條）")
 
 
 async def test_setting_a_point_turns_face_detection_off():

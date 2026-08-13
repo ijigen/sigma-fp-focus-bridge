@@ -222,6 +222,313 @@ Confirmed against the fp. Names are sigma-ptpy's.
 | `0x9036` | GetMovieFileInfo | |
 | `0x9037` | GetPartialMovieFile | **only serves index 0** |
 
+### Superseded: the camera carries its own command table
+
+Everything above was inferred from behaviour, with sigma-ptpy's names. The
+firmware carries the real thing — **71 commands, opcode, handler and the
+camera's own name for each**, and it includes a whole family sigma-ptpy has
+never heard of.
+
+The table is in the data segment (`seg1`, base `0xC2EF6E00`) starting at
+`0xC2F22F2C`, 16 bytes per record:
+
+```
+u32  opcode
+ptr  handler
+ptr  name        → an ASCII string in seg0
+ptr  aux         → shared per family; the GIMBAL entries all point at 0xC04EF528
+```
+
+**Finding it does not need Ghidra.** The name strings have no pointers into them
+from the code segment and no `movw`/`movt` pair builds their addresses — which is
+why an xref hunt comes up empty. The pointers live in the *data* segment, so a
+plain byte search for a known string address finds the table immediately.
+
+What this settles about the scan of `0x9010`–`0x9042`:
+
+| was recorded as | actually |
+|---|---|
+| `0x902C` "undocumented; a change notification" | `GetCamStatus2` — the guess was right |
+| `0x9039` "a small flag whose meaning is unknown" | `GetCamOpPermission` |
+| `0x9010` / `0x9011` / `0x901A` "payload with no structure" | `GetCamConfig` / `GetCamStatus` / `GetCamCanSetInfo` |
+| `0x902E` "always empty" | `GetCamCanSetInfo4` |
+| `0x901D` "USBTimeoutError, camera dropped off, power cycle only" | **`ClearImageDBAll`** — a write, and a destructive one |
+| `0x9038` same | `SetCamDataGroupGPS` — also a write |
+| `0x901E`, `0x901F`, `0x903B`–`0x9042` "no data phase" | **not in the table.** They do not exist. |
+
+### The GIMBAL family
+
+Sixteen commands in `0x94xx`, absent from sigma-ptpy. This is the second focus
+entry point, and the reason any of this matters.
+
+| Op | Name | Handler |
+|---|---|---|
+| `0x9401` | `GIMBAL_OpenApplication` | `0xC04EECC8` |
+| `0x9402` | `GIMBAL_CloseApplication` | `0xC04EEE50` |
+| `0x9403` | `GIMBAL_GetCamState` | `0xC04EEEF8` |
+| `0x9404` | `GIMBAL_SetCamFocusAllowance` | `0xC04EEFB0` |
+| `0x9405` | `GIMBAL_GetFocusPosition` | `0xC04EEF50` |
+| `0x9411` | `GIMBAL_ExecRelativeFocusDriving` | `0xC04EF000` |
+| `0x9412` | `GIMBAL_ExecAbsoluteFocusDriving` | `0xC04EF1F8` |
+| `0x9413` / `0x9414` | `GIMBAL_Start/StopAutoFocus` | `0xC04EF298` / `0xC04EF2C0` |
+| `0x9421` / `0x9422` | `GIMBAL_Start/StopStillCapture` | `0xC04EF2E8` / `0xC04EF340` |
+| `0x9423` / `0x9424` | `GIMBAL_Start/StopMovieRecording` | `0xC04EF390` / `0xC04EF3B8` |
+| `0x9431` | `GIMBAL_ShiftParameter` | `0xC04EF478` |
+| `0x9432` | `GIMBAL_GetParameter` | `0xC04EF560` |
+| `0x9433` | `GIMBAL_SetGpsParam` | `0xC04EF6D8` |
+
+Everything below is tagged: **[M]** measured on the body, **[D]** read out of the
+firmware, **[?]** inferred and *not* verified. The tags are not decoration — one
+claim in the first draft of this section was an untagged inference, and it was
+wrong (see [Corrected](#corrected-the-gimbal-session-locks-the-body-too)).
+
+Measurements are from **fp firmware 5.02, 45mm-equivalent 28mm lens, 2026-08-13**,
+focus range `3168–14296`.
+
+#### The gate
+
+**[D]** Both focus drives share one entry check (`aux 0xC04EF528`):
+
+```
+mgr[0x728] == 3          else 0x2003   session not open
+state[0x220] != 1        else AF status  (==1 permitted when AF is idle)
+mode == 2 (LiveView)     else 0x200F
+capture-state != 2       else 0x200F
+param[0x10] != 1         else 0x200F
+→ drive
+```
+
+Against `0x9032`'s `state[0x220] == 0`, that is the whole opportunity.
+
+#### Parameters
+
+| | |
+|---|---|
+| `0x9411` Parameter1 | **[D]** the bits of an IEEE-754 float32. `pulses = (f × config[3]) / 20`, clamped to the lens limits. Parameter2 must be 0. |
+| `0x9411` scale | **[M]** `pulses = f × 30` — `f=100 → +3000`, `f=-100 → −2981`, `f=50 → +1500`. So `config[3]` is 600 on this lens. |
+| `0x9412` Parameter1 | **[D]** a plain integer position, not a float. |
+| `0x9412` accuracy | **[M]** exact, and **the same coordinate space as `0x9032`**: asked 4000/12000/8000/6000/11000/8183, read back 4000/11999/8000/6000/10999/8184. Parameter2 may be omitted. |
+
+Sending an integer where `0x9411` wants the float does not fail — `1` reads as
+`1.4e-45`, a drive of about zero, indistinguishable from the gate refusing.
+`ptp_probe.f32_bits()` exists for this.
+
+#### Data phases — get this wrong and the camera drops off the bus
+
+**[M]** Only `0x9401` has one. Everything else in the family is no-data and
+returns its values **in the response parameters**, which is why data-in probing
+reports them as empty:
+
+| | |
+|---|---|
+| `0x9401` | data-in — must go through `/api/probe/ptp` |
+| all other `0x94xx` | no-data — must go through `/api/probe/send` |
+
+The asymmetry matters. Probing a no-data command with data-in raises a clean
+`AttributeError` and the camera is unharmed. Sending a command that *has* a data
+phase down the no-data path makes the camera wait for a phase that never comes:
+`USBTimeoutError`, device off the bus, bridge restart. That is how
+`SigmaCloseApplication` — data-out, ten bytes of payload — took the camera down
+here. **Probe unknown commands data-in first.** `ptp_probe.send_raw()` now
+refuses the known data-phase commands outright.
+
+#### The session
+
+**[M]** `0x9401` returns a 79-byte IFD:
+
+```
+tag 1  String   "SIGMA fp"     model
+tag 2  String   "91411817"     body serial
+tag 3  String   "V91"
+tag 4  Float32  1.07           gimbal protocol version
+```
+
+`ConfigApi` (`0x9035`) answers with the same shape and the same three identity
+fields, but carries **tag 5 = 1.24** instead. Two parallel "open" commands, each
+reporting its own protocol version.
+
+**[M]** `GIMBAL_GetCamState` (`0x9403`) reads **1** idle, **2** recording,
+**3** just after a take ends. It stayed at 3 rather than returning to 1.
+
+**[?]** Whether that value *is* `state[0x220]`. It matches the prediction (the
+gate needs `!= 1`, and recording reads 2), but nothing measured here ties the two
+together.
+
+Order: `0x9401` → `0x9404` → `0x9411`/`0x9412` → `0x9402`. Response codes as the
+firmware uses them: `0x2001` OK, `0x2003` session not open or wrong state,
+`0x200F` gate refused, `0x2019` failed. **[M]** `0x2003` and `0x200F` come back
+from ptpy as the *names* `SessionNotOpen` and `AccessDenied`, not as numbers.
+
+### API mode and the GIMBAL session are mutually exclusive
+
+**[M]** With `ConfigApi`'s API mode active, **all sixteen GIMBAL commands return
+`0x2003`** — including `GIMBAL_OpenApplication` itself. After
+`CloseApplication`, `0x9401` succeeds immediately.
+
+**[M]** The reverse is not symmetrical. `ConfigApi` sent while a GIMBAL session
+is open **is accepted and returns its 79 bytes — but does not take effect**: the
+whole `0x90xx` family still answers with 0 bytes. Closing the GIMBAL session does
+not retroactively enable it either; `ConfigApi` has to be sent again afterwards.
+
+**[M]** Outside API mode the `0x90xx` family is answered but empty — live view,
+focus group, exposure, capabilities and movie group all return **0 bytes**. Not
+an error. Just nothing.
+
+So a GIMBAL session gives you focus, AF, shutter and recording, and costs you
+live view, every setting read and write, focus mode, focus area, face/eye
+detection and image transfer.
+
+#### Corrected: the GIMBAL session locks the body too
+
+**[M]** Opening a GIMBAL session locks the physical controls, exactly as API mode
+does. Closing it releases them.
+
+An earlier draft of this section said body controls stayed live under GIMBAL —
+reasoning from `leave_api_mode` restoring them, which is true of *plain* non-API
+mode and does not survive a second application taking the camera. It was never
+tested and it was wrong. Both sessions are an external application claiming the
+body; neither leaves the operator their buttons.
+
+#### Switching costs about three quarters of a second
+
+**[M]** Verified step by step — each transition confirmed to have actually taken
+effect before timing the next:
+
+| | |
+|---|---|
+| `CloseApplication` (+ bridge bookkeeping) | 183 ms |
+| `0x9401 GIMBAL_OpenApplication` | 104 ms |
+| `GIMBAL_CloseApplication` | 118 ms |
+| `ConfigApi` | 351 ms |
+| **round trip** | **≈ 750 ms** |
+| for scale: one cheap PTP read | 3.5 ms |
+| for scale: one live view frame | 29.7 ms |
+
+**This kills interleaving.** Alternating "grab a frame in API mode, drive focus
+in GIMBAL mode" inside a take would cost 22 dropped frames per switch.
+
+> Two earlier attempts at this number were invalid and are recorded so nobody
+> repeats them. The first sent `CloseApplication` instead of
+> `SigmaCloseApplication`; the name check rejected it before the USB, so nothing
+> switched and the measured 4–5 ms was pure HTTP overhead — the errors were
+> invisible because the timing harness discarded them. The second let the
+> bridge's own bookkeeping fall out of sync with the camera, so `/api/release`
+> took a no-op fast path and reported success without closing anything. **Verify
+> that a transition happened before timing it.**
+
+#### Known bad: `GIMBAL_GetParameter` (`0x9432`)
+
+**[M]** Repeated calls desynchronise the PTP transaction — responses start
+arriving one behind their requests, surfacing as alternating
+`AttributeError: ResponseCode`. It resynchronised on its own here, but this is
+the state that precedes the camera dropping off the bus. Leave it alone until
+someone reads the handler.
+
+**[?]** `0x9431 ShiftParameter` and `0x9433 SetGpsParam` are unprobed.
+`ShiftParameter` changes something, and `SetGpsParam` is probably data-out —
+which is the shape that kills the camera when probed wrong.
+
+### What a GIMBAL session can actually do
+
+**[M]** All of it on the body, in one session:
+
+| | |
+|---|---|
+| `0x9412` absolute focus | exact, `0x9032`'s coordinate space |
+| `0x9411` relative focus | `f × 30` pulses |
+| `0x9413` autofocus | the camera really focuses — `8000 → 7187` |
+| `0x9414` stop AF | OK |
+| `0x9423` / `0x9424` recording | OK, **and a real clip lands on the card** |
+| `0x9421` / `0x9422` stills | OK; `Start` answers `[1]` |
+| `0x9403` / `0x9405` | state and focus position |
+| `0x9404` focus allowance | OK with Parameter1 = 1 |
+
+**[M] Focus drives during an actual take.** Started with `0x9423`, drove
+`f32=-100` while `GetCamState` read 2, position went `10513 → 7532`, and the
+resulting clip was confirmed present on the card. This is the thing `0x9032`
+cannot do.
+
+**[M]** It also drives at state 3 — after the take has stopped — which is exactly
+where the `0x9032` path stays dead until release + acquire.
+
+**[?]** Whether switching modes mid-take interrupts recording. Never measured,
+and at 750 ms per switch there is no design that wants to.
+
+**[?]** Whether `ConfigApi` after a `CloseApplication` resets settings. The SDK
+says `ConfigApi` resets to defaults; this project measured that a *second*
+`ConfigApi` inside one session resets nothing, but a switch cycle opens a **new**
+API session, so that measurement does not cover it.
+
+### The trade-off this leaves
+
+Not a bug, and not something to route around — it is how the camera is built:
+
+| | live view + settings | focus during recording | body controls |
+|---|---|---|---|
+| API mode (`ConfigApi`) | yes | **no** | locked |
+| GIMBAL session (`0x9401`) | **no** | yes | locked |
+| neither | no | no | yes |
+
+Autofocus tracking needs live view as its sensor input, so it lives in the first
+row. Manual focus pulls during a take live in the second. **There is no row with
+both.**
+
+### "API mode" is one mode among several
+
+Worth saying plainly, because everything else in this document is written from
+inside one of them and it is easy to mistake it for *the* way to talk to the
+camera. It is not. It is the one that happened to be documented.
+
+**[D]** The command table has a visible shape: an *open* command, a *close*
+command, and a block of opcodes that only answer in between.
+
+| Opens | Closes | The block | What it is |
+|---|---|---|---|
+| `ConfigAPI` `0x9035` | `CloseApplication` `0x902F` | `0x9010`–`0x903A` | the tethering API — all of this document |
+| `ConfigAdjustment` `0x9101` | `CloseAdjustment` `0x9102` | `0x9103`–`0x910A` | service / calibration |
+| `GIMBAL_OpenApplication` `0x9401` | `GIMBAL_CloseApplication` `0x9402` | `0x9403`–`0x9433` | [gimbals and follow focus](#the-gimbal-family) |
+
+**[M]** Two of these are mutually exclusive, measured. **[?]** Whether the third
+is exclusive with the other two has not been tested, but the symmetry of the
+naming makes it the obvious guess.
+
+The service block is not a mystery either — the names say what it is:
+`LoadAdjustmentData` / `SaveAdjustmentData` (`0x9103` / `0x9104`),
+`ResetCommand` (`0x9105`), `CaptureRAWImage` / `TransferRAWImage`
+(`0x9106` / `0x9107`), `GetCamAdjustmentStatus` / `SetCamAdjustmentStatus`
+(`0x9108` / `0x9109`), `SwitchSpecialMode` (`0x910A`).
+
+> ### Do not probe the adjustment block
+>
+> This is the only warning in this document that is about damage rather than
+> inconvenience. Everything else here recovers with a power cycle.
+>
+> `SaveAdjustmentData` and `SetCamAdjustmentStatus` **write**, and what they
+> write is almost certainly the per-body factory calibration. `ResetCommand`
+> speaks for itself. There is no reason to believe any of it is reversible from
+> the host, and no way to know what a wrong parameter does until it has done it.
+>
+> `POST /api/probe/ptp` and `POST /api/probe/send` will send these — the guards
+> in `ptp_probe.py` are about data phases, not about consequences. The
+> `0x9101`–`0x910A` range is off limits unless you can restore a body you have
+> bricked.
+
+There is a fourth group with no open/close of its own: `XCSetLong` `0x9201`,
+`XCGetLong` `0x9202`, `XCSetVar` `0x9203`, `XCGetVar` `0x9204`, `XCExecute`
+`0x9205`. **[?]** Named like a scripting or debug console — set a variable,
+read a variable, execute — but nothing has been sent to them and the guess rests
+entirely on four identifiers.
+
+And two commands sit outside every block: `GetCamOpPermission` `0x9039` and
+`SetCamOpPermission` `0x903A`. **[?]** A permission gate of some kind, plausibly
+the thing that decides which of these modes a given host is allowed to open.
+`0x9039` answers with a one-byte flag whose meaning is still unknown.
+
+**What this means for anyone reading this document as a specification:** it
+describes one mode of one camera. The focus problem that drove most of this work
+turned out to be unsolvable inside that mode and trivial in another one. That is
+worth remembering before concluding that the fp cannot do something.
+
 **`0x902C` is a change notification.** It is not in the SDK. It returns an IFD
 whose tag 4 is a list of opcodes, and that list changes as you operate the
 camera — it is the camera telling you which groups have new data. Useful if you
@@ -833,6 +1140,131 @@ All four fields go in **one** transaction. Any of the three switches left on and
 the camera takes focus back: `PreConstAF` defaults to On and will override the
 position within a frame or two.
 
+### The focus drive is gated on the capture state
+
+Focus commands sent during recording are accepted and ignored, and stopping the
+take does not bring focus back — only release + acquire does. A decompile of the
+fp firmware gives the mechanism. The handler for `0x9032` parses the target and
+then:
+
+```c
+state = getCaptureState();               // global singleton
+if (state[0x220] == 0 && state[0x7c] == 0)
+    drive_focus(target);                 // only from an idle state
+// otherwise: ACKed, nothing moves
+```
+
+`state[0x220]` is the capture state, and the same `u16` is handed back to the
+host verbatim in the capture-status reply. So the gate is readable from outside.
+
+**Note the second condition.** `state[0x7c]` is *not* reported to the host, so
+"the status reads 0 and focus still will not move" is not a contradiction — it is
+the other half of the gate, and it cannot be told apart from a wrong field
+mapping from this side. That is the one outcome the probes below refuse to call.
+
+The underlying driver additionally requires mode == 2 (LiveView) and answers PTP
+error `0x200f` otherwise, but LiveView stays up during recording — **the block is
+the handler-level gate, not the mode.**
+
+This looks deliberate rather than broken. Tethered focus is allowed while the
+camera is idle; during a take the fp expects focus to belong to its own
+continuous AF or to the lens ring.
+
+**There is a second entry point with a looser gate.** Both call the same driver:
+
+| Handler | Reached by | Drives when |
+|---|---|---|
+| `FUN_c04f5ae8` | `SetCamDataGroupFocus` (`0x9032`) | `state[0x220] == 0` |
+| `FUN_c04ef1f8` | `GIMBAL_Exec{Relative,Absolute}FocusDriving` | `state[0x220] != 1` |
+
+The `GIMBAL_*` family serves external gimbals and stabilisers, which pull focus
+*while recording* — the whole point of a follow focus — so a looser gate there is
+what you would expect.
+
+**Which means the value during recording decides everything:**
+
+```
+recording state == 1        both gates block. No fix in this direction.
+recording state != 0, != 1  0x9032 blocked, GIMBAL not. Worth testing.
+```
+
+#### What is confirmed and what is not
+
+| | |
+|---|---|
+| `0x9032`'s focus drive is gated on `state[0x220]`, and recording blocks it | decompiled |
+| `state[0x220]` is the capture state, reported to the host | decompiled |
+| The `GIMBAL_*` entry point exists and gates on `!= 1` | decompiled |
+| `state[0x220]` **is** `CamCaptStatus.CaptStatus` | inferred — `Int16ul`, same meaning, returned verbatim. Three matching properties, not a proof. |
+| The value during recording | **[?]** still not measured through this field. `GIMBAL_GetCamState` reads 2 while recording, which fits, but nothing ties that reading to `state[0x220]`. |
+| **The gimbal path works during recording** | **[M] settled on the body.** `0x9411` drove the lens `10513 → 7532` mid-take and the clip landed on the card. See [the GIMBAL family](#the-gimbal-family). |
+| `state[0x220]` **is** `CamCaptStatus.CaptStatus` | **[M] refuted as an operational rule.** See below. |
+
+#### Refuted: the reported capture status is not the gate
+
+`captgate` was built to test the `CaptStatus` inference by shooting a still and
+leaving the entry unreleased. **[M]** The result: status `ImageGenCompleted` (5)
+and focus drove anyway, 6104 → 4104, arrived.
+
+That does not refute the firmware gate — it refutes using this field to observe
+it. `CamCaptStatus` is addressed per database entry, so the still created an
+entry and slot 0 returned *that entry's* completion status; the global the gate
+reads may never have left 0. `captgate` now reads a second, entry-less slot as a
+control and reports `entry_status_is_not_the_global` rather than claiming a
+refutation.
+
+**The consequence is that `captgate` cannot confirm the gate at all on this
+body.** A still only ever creates an entry; it never moves the global. The
+`capt_status_is_the_gate` verdict is unreachable here and is kept only so the
+probe can describe a camera that behaves differently. The question was settled
+from the other end instead — by driving focus through the GIMBAL path during a
+real take.
+
+**A global in the firmware, per-entry over the wire — and slot 0 reconciles
+them.** The decompile reads a single global; this project measured the status as
+addressed per database entry. `capture.wait_until_done` already records the join:
+*slot 0 stays at the previous shot's completion status*, which is why it must
+never be polled in place of the real entry. Slot 0 behaving like a leftover
+rather than a record is what a global reported through a per-entry API looks
+like.
+
+Two probes, both using only known opcodes:
+
+- `POST /api/probe/captgate` — tests the inference itself, **with no recording
+  involved**: shoot a still and leave the entry unreleased, and focus should be
+  blocked; clear it, and focus should come straight back. If focus drives while
+  the status is non-zero, the inference is dead and everything downstream of it
+  goes with it.
+- `POST /api/probe/focusgate` — measures the recording value, which is what
+  decides whether the gimbal path is worth chasing.
+
+Both are kept for the record, but read
+[Refuted](#refuted-the-reported-capture-status-is-not-the-gate) first: neither
+can settle the question on this body, and the answer came from the GIMBAL path
+instead. See [API.md](API.md#post-apiprobecaptgate).
+
+**The opcodes are no longer missing.** They are in
+[the GIMBAL family](#the-gimbal-family) — the firmware's own command table gives
+opcode, handler and name for all sixteen.
+
+The earlier full scan of `0x9010`–`0x9042` does **not** rule them out, for two
+reasons.
+
+**It only ever asked data-in questions.** `ptp_probe.recv_raw()` waits for a data
+phase, so a no-data action command is recorded as a failure — indistinguishable
+from an empty slot. The decompile settles this: `0x9038` is the GPS command, and
+the scan logged it as *"USBTimeoutError, camera dropped off the bus, power cycle
+only"*. The command was there all along; the timeout was us waiting for data that
+was never coming. Every "dropped off" and "no data phase" row in that scan has to
+be re-read in that light. The survivors — completed, no data phase, camera
+unharmed — are `0x901E`, `0x901F` and `0x903B`–`0x9042`, all sent with empty
+parameters, and a relative drive of zero steps moves nothing.
+
+**And the range was too narrow.** The firmware also carries `0x9109` and `0x9433`
+(`SetGpsParam`), both outside `0x9010`–`0x9042`. If the gimbal commands share one
+`0x94xx` opcode with a sub-command code — which is the shape to expect from a
+family this size — nothing has ever been sent near them.
+
 ### Handing focus back to the camera
 
 ```
@@ -1003,8 +1435,21 @@ Written down so nobody re-derives them:
 
 - What puts the camera into the "will not serve transfers" state. Reproducible
   by misusing `0x9037`, but not fully characterised.
-- `0x902E` always returns an empty payload, in every state tried.
-- `0x9039` returns a small flag; the meaning is unknown.
+- `0x902E` always returns an empty payload, in every state tried. The firmware
+  calls it `GetCamCanSetInfo4`.
+- `0x9039` returns a small flag; the firmware calls it `GetCamOpPermission`, but
+  what the flag means is still unknown.
+- Whether `GIMBAL_GetCamState`'s 1/2/3 is literally `state[0x220]`. It fits the
+  gate, but nothing measured connects them.
+- What `GIMBAL_GetParameter` (`0x9432`) returns, and why repeated calls
+  desynchronise the transaction. Unsafe to probe further blind.
+- `GIMBAL_ShiftParameter` (`0x9431`) and `GIMBAL_SetGpsParam` (`0x9433`) — shape
+  and data phase both unknown. `SetGpsParam` is probably data-out, which is the
+  case that takes the camera off the bus when probed wrong.
+- Whether `ConfigApi` after a `CloseApplication` resets settings. A *second*
+  `ConfigApi` inside one session does not, but a mode switch opens a new one.
+- Whether switching sessions mid-take interrupts recording. At 750 ms a switch
+  there is no design that wants to, so this may stay unanswered.
 - DataGroupMovie tag 5 is unidentified.
 - Movie tags 11–14 are named from the `+100` relationship but their value
   encodings are unverified.
