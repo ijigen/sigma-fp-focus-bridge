@@ -3,7 +3,11 @@
 自動跟焦。目標是在 Sigma fp 上做到機身自己做不到的事 —— 而且**極力避免抽風**，
 因為來回搜尋一次就毀掉一個鏡頭。
 
-透過 HTTP / WebSocket 跟 [sigma-fp-bridge](../sigma-fp-bridge) 溝通，不直接碰
+> **這個目錄原本是獨立的 repo，已併入 [sigma-fp-bridge](..)。** 開發已停止 ——
+> 錄影中改不了對焦這件事讓整條路轉向，見上層 README 的
+> [Where it went](../README.md)。程式與量測結論原樣保留。
+
+透過 HTTP / WebSocket 跟 [sigma-fp-bridge](..) 溝通，不直接碰
 相機。所以這裡可以整個重寫而不動到一個已經能用的相機驅動，而 bridge 那個 10 MB
 的單檔下載也不必背上 numpy 和 pyobjc。
 

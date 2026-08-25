@@ -7,7 +7,7 @@
 > a session that cannot coexist with this one, so the focus-pulling work this
 > server was built for moved off it entirely.
 >
-> Read [the autopsy](../README.md#why-it-is-not-the-plan-any-more) before
+> Read [the autopsy](../README.en.md#why-it-is-not-the-plan-any-more) before
 > building on this. If you want HTTP control of an fp for stills, settings, live
 > view or protocol research, you are in the right place.
 

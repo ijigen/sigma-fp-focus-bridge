@@ -1,64 +1,62 @@
 # sigma-fp-bridge
 
-Control a **Sigma fp** over USB — focus, exposure, movie settings, recording,
-tethered stills — from a browser, a script, or anything that speaks HTTP.
+**中文** · [English](README.en.md)
 
-<!-- GitHub renders this bare URL as a player because it hosts the file itself;
-     a relative path to docs/demo.mp4 would not play, on GitHub or on Forgejo.
-     The file stays in docs/ for anyone reading the repo elsewhere. -->
+用 USB 控制 **Sigma fp** —— 對焦、曝光、錄影設定、錄影、連機拍攝 —— 從瀏覽器、
+腳本、或任何講得了 HTTP 的東西。
+
+<!-- GitHub 會把這個裸網址算繪成播放器，因為檔案是它自己託管的；
+     指向 docs/demo.mp4 的相對路徑在 GitHub 和 Forgejo 上都不會播。
+     檔案留在 docs/ 給在其他地方讀這個 repo 的人。 -->
 
 https://github.com/user-attachments/assets/32b5e32b-f669-43c7-a34f-81bc41edbcac
 
-*1:49 — focus, tap-to-focus, settings, recording.
-Not playing? [docs/demo.mp4](docs/demo.mp4)*
+*1:49 —— 對焦、點擊對焦、設定、錄影。
+播不出來？[docs/demo.mp4](docs/demo.mp4)*
 
-> Built with [Claude Code](https://claude.com/claude-code). The protocol
-> reverse-engineering, the library patches and most of the code came out of
-> pair-programming with it.
+> 用 [Claude Code](https://claude.com/claude-code) 做的。協定的反向工程、函式庫
+> 的修補、以及大部分程式碼，都是跟它結對寫出來的。
 
 ---
 
-> ### Status: research instrument, not a dependency
+> ### 狀態：研究工具，不是相依套件
 >
-> This was built to feed an autofocus system — live view in, focus positions
-> out. **It cannot do that job, and the camera is the reason.** Focus commands
-> sent through the tethering API are silently ignored while recording; the
-> firmware gates them behind an idle capture state on purpose. There is a second
-> entry point that works mid-take, and its session is mutually exclusive with the
-> one this bridge holds open.
+> 這是為了餵一套自動對焦系統而做的 —— live view 進來、對焦位置出去。
+> **它做不到那件事，而原因在相機。** 透過 tethering API 送的對焦指令在錄影中
+> 會被靜靜忽略；韌體刻意把它們擋在「拍攝狀態閒置」這道閘門後面。有第二個入口
+> 在錄影中是通的，而那條路的 session 跟這個 bridge 持著的那個互斥。
 >
-> So the autofocus work moved off it entirely — image over HDMI, control over the
-> gimbal command set. **Neither path goes through this server.**
+> 所以自動對焦的工作整個搬走了 —— 影像走 HDMI、控制走 GIMBAL 指令。
+> **兩端都不再經過這個 server。**
 >
-> It still does everything below, and does it well; nothing here is broken. But
-> it is no longer on anyone's product path, and it should not be treated as a
-> runtime dependency. What outlived it is
-> [the protocol documentation](#what-outlived-it) and the probes that produced
-> it. [The full autopsy](#why-it-is-not-the-plan-any-more).
+> 底下寫的功能它全都做得到，也做得好，沒有任何東西壞掉。但它已經不在任何人的
+> 產品路線上，不該被當成 runtime 相依。活下來的是
+> [協定文件](#活下來的東西)和產生它的那些探測工具。
+> [完整的死因報告](#為什麼它不再是路線)。
 >
-> **Where the work went:**
+> **它當初要餵的那套自動對焦系統現在在 [`focus-ai/`](focus-ai/)**，連同歷史一起
+> 併進來了。之後的去向：
 >
 > | | |
 > |---|---|
-> | Focus during recording, over the gimbal command set | [**ijigen/sigma-fp-gimbal-ai**](https://github.com/ijigen/sigma-fp-gimbal-ai) |
-> | Current direction — the firmware itself | [**ijigen/fpSup**](https://github.com/ijigen/fpSup) |
+> | 錄影中控焦，走 GIMBAL 指令 | [**ijigen/sigma-fp-gimbal-ai**](https://github.com/ijigen/sigma-fp-gimbal-ai) |
+> | 目前的方向 —— 韌體本身 | [**ijigen/fpSup**](https://github.com/ijigen/fpSup) |
 >
-> The second pivot is the same lesson twice over: this repository ends where
-> black-box measurement ends, and the answers to what it could not settle turned
-> out to be readable in the firmware all along.
+> 第二次轉向是同一課上了兩遍：這個 repo 結束在黑盒量測結束的地方，而它解不掉的
+> 那些問題，答案一直都寫在韌體裡讀得到。
 
 ---
 
-## Run it
+## 跑起來
 
-**1.** Download `sigma-fp-bridge-v0.1.1-macos-arm64` from [**Releases**](../../releases).
-For an **Apple Silicon** Mac. On an Intel Mac, [build it](#from-source).
+**1.** 從 [**Releases**](../../releases) 下載 `sigma-fp-bridge-v0.1.1-macos-arm64`。
+給 **Apple Silicon** 的 Mac。Intel Mac 請[自己編譯](#從原始碼)。
 
-**2.** Turn the camera on. Connect it to the computer with a USB-C cable.
+**2.** 開相機，用 USB-C 線接上電腦。
 
-**3.** The camera screen asks how to connect. Tap **Camera Control**.
+**3.** 相機螢幕會問要怎麼連線。點 **Camera Control**。
 
-**4.** Open Terminal and paste these four lines:
+**4.** 開終端機，貼上這四行：
 
 ```bash
 cd ~/Downloads
@@ -67,174 +65,168 @@ xattr -d com.apple.quarantine sigma-fp-bridge-v0.1.1-macos-arm64
 sudo ./sigma-fp-bridge-v0.1.1-macos-arm64
 ```
 
-It asks for your Mac password. Typing shows nothing — that is normal.
+它會問你 Mac 的密碼。打字時什麼都不會顯示，那是正常的。
 
-**5.** Open this in a browser:
+**5.** 在瀏覽器開這個：
 
 ```
 http://localhost:1025/
 ```
 
-Done. To stop it, press `Ctrl` + `C` in the Terminal.
+完成。要停止的話在終端機按 `Ctrl` + `C`。
 
-Next time, only the last line is needed.
+下次只需要最後一行。
 
-### If it does not work
-
-| | |
-|---|---|
-| *"cannot be opened because the developer cannot be verified"* | You skipped the `xattr` line. Run it and try again. |
-| `Permission denied` | You skipped the `chmod` line. |
-| `Bad CPU type in executable` | Intel Mac. [Build from source](#from-source). |
-| `No such file or directory` | The file is not in `~/Downloads`. `cd` to wherever you put it. |
-| The camera screen shows no menu | Camera menu: **SYSTEM → USB Mode → Camera Control** |
-| The buttons on the camera do nothing | Normal. Click **Release to Body** in the browser to get them back. |
-| Nothing appears in the browser | Wait a few seconds and reload. The bridge keeps retrying on its own. |
-| Port 1025 is taken | `SIGMA_BRIDGE_PORT=9000 sudo -E ./sigma-fp-bridge-v0.1.1-macos-arm64`, then open `http://localhost:9000/` |
-
-<sub>The binary is ad-hoc signed, not notarised — hence the `xattr` line. If you
-would rather not do that, build it yourself; the source is right here.</sub>
-
----
-
-## What it does
-
-**Focus** — drive the lens motor to an absolute position, with the range read
-from the mounted lens; a slider that sends continuously while dragged; MF /
-AF-S / AF-C; tap the preview to place the AF point, with the camera's real AF
-area drawn on the frame; AF frame size, face and eye detection.
-
-**Exposure and image** — aperture, shutter (speed or angle), ISO, ISO Auto,
-exposure compensation, metering, white balance and colour temperature, colour
-mode, colour space, tone, lens optics compensation, DC crop, electronic
-stabilisation, HDR, fill light.
-
-**Movie** — start and stop recording; format, resolution, bit depth, frame rate,
-audio; pull a recorded MOV back at around 56 MB/s.
-
-**Stills** — tethered capture downloaded to the computer, DNG or JPEG or both,
-optionally without writing to the card.
-
-**Live view** — MJPEG at about 24 fps, which is what the camera answers at.
-
-Options come from what the camera declares it can do *right now*, and every
-write is read back and compared — so a setting the camera silently ignored is
-reported rather than accepted.
-
-### Scope
-
-- **CINE is the tested path.** STILL works — tethered capture, DNG+JPEG,
-  stills-only settings — but has had far less use.
-- **macOS is the tested platform.** There is a Linux launcher and nothing
-  should stop it working there, but it has not been run.
-- One body, one lens (45mm F2.8 DG DN). If yours behaves differently, please
-  open an issue.
-- **UHD 12-bit CinemaDNG is not reachable** over USB
-  ([why](docs/PROTOCOL.md#what-is-not-reachable)).
-
----
-
-## Why it is not the plan any more
-
-The goal was never HTTP control of a camera. It was a focus-pulling AI: watch the
-frame, decide where focus belongs, drive the lens. This server was the plumbing
-for that, and every measured fact below is why the plumbing got routed around.
-
-**Focus cannot be driven through the tethering API while recording.** Commands
-are acknowledged and dropped — no error, focus state reports idle, mode flags all
-correct, lens does not move. Stopping the take does not restore it; only release
-and re-acquire does. Decompiling the firmware showed why: the `0x9032` handler
-only reaches the focus driver from an idle capture state. It is deliberate. A
-tethered app pulls focus while the camera sits still; during a take the fp
-expects focus to belong to its own AF or to the lens ring.
-
-**A second entry point does work mid-take.** `GIMBAL_ExecAbsoluteFocusDriving`
-(`0x9412`) drives the same motor, in the same coordinate space — asked
-4000/12000/8000, read back 4000/11999/8000 — and it drives during a genuine take,
-measured, with the clip confirmed on the card. It carries a looser gate because
-it exists for follow-focus rigs, which pull focus while recording by definition.
-
-**But its session is mutually exclusive with this one.** With the tethering API
-active, all sixteen gimbal commands answer `0x2003`. Inside a gimbal session, the
-entire `0x90xx` family answers with zero bytes: no live view, no settings, no
-focus mode or area, no image transfer. Both sessions lock the physical controls.
-Switching between them costs about 750 ms — far too slow to interleave with a
-33 ms frame interval, and `CloseApplication` may well stop the take.
-
-That left a straight choice: live view *or* focus during recording. Never both.
-
-**So the autofocus system took the image from elsewhere.** HDMI capture instead
-of live view, gimbal commands instead of this API. At which point neither leg of
-the loop touches this server.
-
-**And the last reason to keep it dissolved too.** Setup was the remaining
-argument — exposure, format, frame rate all need the tethering API. But a gimbal
-session leaves the user's own camera settings alone, so setup happens on the body
-where the operator already is. The one thing that genuinely looked API-only, the
-lens focus range from `GetCamCanSetInfo5`, turns out to be reachable by driving
-to each limit and reading back what the firmware clamps to.
-
-Zero dependency, not "mostly redundant".
-
-### Where it went
-
-That work became [**ijigen/sigma-fp-gimbal-ai**](https://github.com/ijigen/sigma-fp-gimbal-ai) —
-HDMI in, gimbal commands out, no tethering API anywhere in the loop.
-[docs/HANDOVER.md](docs/HANDOVER.md) is what was handed over to it: the macOS
-transport, the seven commands that make up the whole camera layer, and the traps
-that cost the most to find.
-
-Then it moved again. The questions this repository could not answer from the
-outside — which commands carry a data phase, what the focus driver does with a
-target that arrives mid-move, what else the camera will accept — are all readable
-in the firmware, and reading them is cheaper and safer than probing a camera that
-drops off the USB bus when you guess wrong. That work is
-[**ijigen/fpSup**](https://github.com/ijigen/fpSup);
-[docs/RE_REQUESTS.md](docs/RE_REQUESTS.md) is the list of questions it started
-from.
-
-Both pivots have the same shape. Every wrong conclusion recorded in
-[PROTOCOL.md](docs/PROTOCOL.md) came from measuring a black box and generalising;
-every one of them was settled, in the end, by reading something instead.
-
-### What outlived it
-
-The server was the disposable part. These are not:
+### 如果不行
 
 | | |
 |---|---|
-| **[docs/PROTOCOL.md](docs/PROTOCOL.md)** | The camera's protocol, measured — including the firmware's own 71-command table, the gimbal set, and the focus gate |
-| **[docs/GOTCHAS.md](docs/GOTCHAS.md)** | The traps, each one paid for |
-| `ptp_probe.py` | Raw opcode probing, both data phases, with the guard that stops the wrong one taking the camera off the bus |
-| `sigma_fp_focus.open_camera` | USB backend selection, the libusb fallback, taking the device from `ptpcamerad` |
-| `tests/fake_camera.py` | Every measured camera behaviour, including the ones that surprised us |
+| *「無法打開，因為無法驗證開發者」* | 你跳過了 `xattr` 那行。跑一次再試。 |
+| `Permission denied` | 你跳過了 `chmod` 那行。 |
+| `Bad CPU type in executable` | Intel Mac。[從原始碼編譯](#從原始碼)。 |
+| `No such file or directory` | 檔案不在 `~/Downloads`。`cd` 到你放的地方。 |
+| 相機螢幕沒有跳選單 | 相機選單：**SYSTEM → USB Mode → Camera Control** |
+| 相機上的按鍵沒反應 | 正常。在瀏覽器點 **Release to Body** 就會還給你。 |
+| 瀏覽器什麼都沒有 | 等幾秒再重整。bridge 會自己一直重試。 |
+| 1025 埠被佔用 | `SIGMA_BRIDGE_PORT=9000 sudo -E ./sigma-fp-bridge-v0.1.1-macos-arm64`，然後開 `http://localhost:9000/` |
 
-Read PROTOCOL.md's provenance tags before trusting anything: **[M]** measured on
-the body, **[D]** read out of the firmware, **[?]** inferred and not verified.
-That distinction exists because an untagged inference in an earlier draft turned
-out to be wrong.
-
-### What it is still good for
-
-Nothing here regressed. If you want HTTP control of an fp — tethered stills,
-settings, live view, recording, protocol research — this does that, and the
-probe endpoints make the next round of reverse-engineering cheap. It just is not
-the thing that pulls focus during a take.
+<sub>執行檔是 ad-hoc 簽章、沒有公證，所以才需要那行 `xattr`。不想這樣做的話就
+自己編譯，原始碼就在這裡。</sub>
 
 ---
 
-## Documentation
+## 它做得到什麼
+
+**對焦** —— 把鏡頭馬達驅動到絕對位置，範圍是從裝著的鏡頭讀來的；拖曳時連續送出的
+滑桿；MF / AF-S / AF-C；點預覽畫面放置對焦點，相機真正的 AF 區域會畫在畫面上；
+對焦框大小、臉部與眼睛偵測。
+
+**曝光與影像** —— 光圈、快門（速度或角度）、ISO、ISO 自動、曝光補償、測光、
+白平衡與色溫、色彩模式、色彩空間、色調、鏡頭光學補償、DC 裁切、電子防手震、
+HDR、補光。
+
+**錄影** —— 開始與停止錄影；格式、解析度、位元深度、幀率、音訊；把錄好的 MOV
+以約 56 MB/s 拉回來。
+
+**靜態拍攝** —— 連機拍攝並下載到電腦，DNG 或 JPEG 或兩者，也可以選擇不寫進記憶卡。
+
+**Live view** —— MJPEG，約 24 fps，那是相機回得出來的速度。
+
+選項來自相機**當下**宣告它做得到的東西，而且每一次寫入都會讀回比對 —— 所以被
+相機默默忽略的設定會被回報出來，而不是當成成功。
+
+### 適用範圍
+
+- **CINE 是測過的路徑。** STILL 也能用 —— 連機拍攝、DNG+JPEG、靜態專屬設定 ——
+  但用得少很多。
+- **macOS 是測過的平台。** 有 Linux 啟動腳本，理論上沒有東西擋著，但沒跑過。
+- 一台機身、一顆鏡頭（45mm F2.8 DG DN）。你的行為不一樣的話，請開 issue。
+- **UHD 12-bit CinemaDNG 透過 USB 拿不到**
+  （[原因](docs/PROTOCOL.md#what-is-not-reachable)）。
+
+---
+
+## 為什麼它不再是路線
+
+目標從來不是「用 HTTP 控相機」。是一套跟焦 AI：看畫面、決定焦點該在哪、驅動鏡頭。
+這個 server 是那件事的管線，而下面每一條量出來的事實，都是管線被繞開的理由。
+
+**錄影中沒辦法透過 tethering API 驅動對焦。** 指令被收下然後丟掉 —— 沒有錯誤、
+對焦狀態回報閒置、模式旗標全對、鏡頭不動。停止錄影也不會恢復，只有 release 再
+acquire 才解得開。反編譯韌體之後知道原因：`0x9032` 的處理器只有在拍攝狀態閒置時
+才碰得到對焦驅動器。這是刻意的。tethering app 在相機靜止時拉焦；拍攝當下，fp
+預期對焦屬於它自己的 AF 或鏡頭環。
+
+**有第二個入口在錄影中是通的。** `GIMBAL_ExecAbsoluteFocusDriving`（`0x9412`）
+驅動同一顆馬達、用同一個座標空間 —— 送 4000/12000/8000，讀回 4000/11999/8000 ——
+而且在一段真的在錄的影片進行中驅動成功，實測，檔案已確認在記憶卡上。它的閘門比較
+鬆，因為它本來就是給跟焦器用的，而跟焦器的定義就是在錄影中拉焦。
+
+**但它的 session 跟這一個互斥。** tethering API 開著時，十六個 GIMBAL 指令全部
+回 `0x2003`。在 GIMBAL session 裡面，整組 `0x90xx` 回 0 bytes：沒有 live view、
+沒有設定、沒有對焦模式與區域、沒有影像傳輸。兩種 session 都鎖住機身按鍵。切換一次
+約 750 ms —— 遠遠慢過 33 ms 的影格間隔，而且 `CloseApplication` 很可能會中斷錄影。
+
+於是只剩一個二選一：**錄影中要 live view，還是要控焦。永遠不能兩者兼得。**
+
+**所以那套自動對焦系統從別的地方拿影像。** 用 HDMI 擷取取代 live view、用 GIMBAL
+指令取代這個 API。到這裡，迴路的兩端都不再碰這個 server。
+
+**而最後一個留著它的理由也沒了。** 剩下的論點是「開拍前的設定需要 tethering API」
+—— 曝光、格式、幀率。但 GIMBAL session 不會動使用者自己的設定，所以設定在機身上做
+就好，而操作者本來就在那裡。唯一看起來真的只有 API 拿得到的東西 ——
+`GetCamCanSetInfo5` 給的鏡頭對焦範圍 —— 結果驅動到兩端、讀回韌體夾住的值就有了。
+
+不是「大致上多餘」，是零相依。
+
+### 它當初要餵的那個 client：[`focus-ai/`](focus-ai/)
+
+這份檔案開頭講的那套自動對焦系統不是假設 —— 它就在這個 repo 裡，連同它自己的歷史
+一起併進來。它靠對焦位置跟著人臉，透過 HTTP 和 WebSocket，從不直接碰相機。三個
+互補的訊號：臉在畫面上的寬度（有號、粗略）、散焦模糊（無號、精細）、以及線性預測
+用來補相機管線的 135 ms 延遲。鏡頭自己的「臉寬 → 對焦位置」曲線是在一般使用中學
+出來的，不需要操作者做任何校正步驟。
+
+**看程式之前先讀 [`focus-ai/FINDINGS.md`](focus-ai/FINDINGS.md)。** 裡面有三條
+**走不通**的光學路 —— 軸向色差、球面像差、像散，在這兩顆鏡頭上量出來全是零，所以
+單張畫面看不出前焦還是後焦。那些否定結果比程式碼值錢，因為它們讓下一個人不必再量
+一次。
+
+它不再維護。錄影就是它停下來的地方：一個沒辦法在拍攝中拉焦的跟焦器不算做到那件事，
+而那正是把所有東西推往下面那個方向的原因。
+
+### 後來去了哪裡
+
+那份工作變成了
+[**ijigen/sigma-fp-gimbal-ai**](https://github.com/ijigen/sigma-fp-gimbal-ai) ——
+HDMI 進、GIMBAL 指令出，迴路裡沒有任何 tethering API。
+[docs/HANDOVER.md](docs/HANDOVER.md) 就是交接給它的東西：macOS 的傳輸層、構成整個
+相機層的那七個指令、以及最花時間才找到的那些坑。
+
+然後它又搬了一次。這個 repo 從外面答不出來的問題 —— 哪些指令帶資料相位、對焦
+驅動器收到移動中送來的目標會怎樣、相機還接受什麼 —— 全部都在韌體裡讀得到，而讀
+比探便宜也安全，畢竟猜錯的時候相機會從 USB 上掉線。那份工作是
+[**ijigen/fpSup**](https://github.com/ijigen/fpSup)；
+[docs/RE_REQUESTS.md](docs/RE_REQUESTS.md) 是它出發時的問題清單。
+
+兩次轉向形狀一樣。[PROTOCOL.md](docs/PROTOCOL.md) 裡記錄的每一條被推翻的結論，
+都是量一個黑盒然後過度推廣得來的；而最後每一條都是靠「讀」而不是「量」解決的。
+
+### 活下來的東西
+
+server 是可丟的那一部分。這些不是：
 
 | | |
 |---|---|
-| **[docs/API.md](docs/API.md)** | Every endpoint and WebSocket message |
-| **[docs/PROTOCOL.md](docs/PROTOCOL.md)** | The camera's PTP protocol, measured |
-| **[docs/GOTCHAS.md](docs/GOTCHAS.md)** | The traps, likeliest first |
-| **[docs/HANDOVER.md](docs/HANDOVER.md)** | For whoever builds the focus-pulling tool: the macOS transport, and what actually happens when you drive the gimbal command set |
-| **[docs/RE_REQUESTS.md](docs/RE_REQUESTS.md)** | What the firmware still has to answer, and why each one blocks something |
+| **[docs/PROTOCOL.md](docs/PROTOCOL.md)** | 相機的協定，量出來的 —— 包含韌體自己那張 71 筆的指令表、GIMBAL 指令組、以及對焦的閘門 |
+| **[docs/GOTCHAS.md](docs/GOTCHAS.md)** | 陷阱，每一條都是付過代價的 |
+| `ptp_probe.py` | 原始 opcode 探測，兩種資料相位都有，附上那道「送錯就會讓相機掉線」的防護 |
+| `sigma_fp_focus.open_camera` | USB backend 選擇、libusb fallback、從 `ptpcamerad` 手上搶裝置 |
+| `tests/fake_camera.py` | 每一個量到的相機行為，包括那些出乎意料的 |
 
-Writing your own implementation: GOTCHAS first, PROTOCOL second. The protocol is
-just work; the traps are what cost time.
+信任任何東西之前先看 PROTOCOL.md 的來源標記：**[M]** 真機量到、**[D]** 從韌體讀出、
+**[?]** 推論且未驗證。這個區分存在的理由是，早期草稿裡一條沒標的推論後來被證明是
+錯的。
+
+### 它現在還適合做什麼
+
+沒有任何東西退步。如果你要用 HTTP 控制一台 fp —— 連機拍攝、設定、live view、
+錄影、協定研究 —— 它做得到，而且那些探測端點讓下一輪反向工程很便宜。它只是不是
+那個在拍攝中拉焦的東西。
+
+---
+
+## 文件
+
+| | |
+|---|---|
+| **[docs/API.md](docs/API.md)** | 每一個端點與 WebSocket 訊息 |
+| **[docs/PROTOCOL.md](docs/PROTOCOL.md)** | 相機的 PTP 協定，量出來的 |
+| **[docs/GOTCHAS.md](docs/GOTCHAS.md)** | 陷阱，最可能踩到的排前面 |
+| **[docs/HANDOVER.md](docs/HANDOVER.md)** | 給接手做跟焦工具的人：macOS 的傳輸層，以及實際驅動 GIMBAL 指令組會發生什麼 |
+| **[docs/RE_REQUESTS.md](docs/RE_REQUESTS.md)** | 韌體還要回答什麼，以及每一項各自擋著什麼 |
+
+要自己寫一套實作的話：先 GOTCHAS，再 PROTOCOL。協定只是工，陷阱才是花時間的地方。
 
 ```bash
 curl http://localhost:1025/api/status
@@ -247,36 +239,35 @@ curl -X POST http://localhost:1025/api/record/start
 
 ---
 
-## From source
+## 從原始碼
 
-`run_mac.sh` runs the tree, never the binary — that is the one to use while
-changing code. Both need `sudo`, for the same unrelated reason.
+`run_mac.sh` 跑的是原始碼，不是執行檔 —— 改程式的時候用這個。兩者都需要 `sudo`，
+理由是同一個而且跟打包無關。
 
 ```bash
 git clone https://github.com/ijigen/sigma-fp-bridge.git
 cd sigma-fp-bridge
-sudo ./run_mac.sh                # creates the venv on first run
-.venv/bin/python diagnose.py     # reads the camera, never drives the motor
+sudo ./run_mac.sh                # 第一次會建立 venv
+.venv/bin/python diagnose.py     # 只讀相機，不會驅動馬達
 ```
 
-Homebrew is not required: [`libusb-package`](https://pypi.org/project/libusb-package/)
-ships a libusb loaded by absolute path, which matters because
-[`sudo` strips `DYLD_*`](docs/GOTCHAS.md#2-sudo-strips-dyld_).
+不需要 Homebrew：[`libusb-package`](https://pypi.org/project/libusb-package/)
+附帶一份 libusb 並以絕對路徑載入，而這件事很重要，因為
+[`sudo` 會剝掉 `DYLD_*`](docs/GOTCHAS.md#2-sudo-strips-dyld_)。
 
-Build a single file:
+打包成單一檔案：
 
 ```bash
 .venv/bin/python -m pip install pyinstaller
 .venv/bin/python -m PyInstaller sigma-fp-bridge.spec
 ```
 
-Output is `dist/sigma-fp-bridge-v<version>-<os>-<arch>`, one file, about 10 MB.
-The version comes from `VERSION` in `mac_bridge_server.py`; the os and arch come
-from the machine you build on, not from a constant. It is what gets
-attached to a release; it is not committed, because a binary in the tree is
-downloaded by everyone who clones and wanted by almost none of them.
+產出是 `dist/sigma-fp-bridge-v<版本>-<os>-<arch>`，單一檔案，約 10 MB。版本來自
+`mac_bridge_server.py` 裡的 `VERSION`；os 與 arch 來自你編譯的那台機器，不是常數。
+它會被附在 release 上；它不進版控，因為樹裡的 binary 每個 clone 的人都會下載，
+而幾乎沒有人要。
 
-Tests need no camera — a fake one stands in:
+測試不需要相機 —— 有一台假的頂著：
 
 ```bash
 for t in tests/test_*.py; do .venv/bin/python "$t"; done
@@ -284,43 +275,42 @@ for t in tests/test_*.py; do .venv/bin/python "$t"; done
 
 ---
 
-## How it is put together
+## 怎麼組起來的
 
 ```
-browser ──HTTP/WS──┐
-scripts ──HTTP─────┤
+瀏覽器 ──HTTP/WS──┐
+腳本   ──HTTP─────┤
                    ▼
-            mac_bridge_server.py     aiohttp; one asyncio loop
+            mac_bridge_server.py     aiohttp；單一 asyncio loop
                    │
-            CameraWorker             one thread owning the camera,
-                   │                 with priorities and timeouts
+            CameraWorker             獨佔相機的單一執行緒，
+                   │                 帶優先權與逾時
                    ▼
-            sigma_fp_focus.py        vendor PTP: focus, settings, capture
-            camera_settings.py       settings table, APEX conversion
+            sigma_fp_focus.py        vendor PTP：對焦、設定、拍攝
+            camera_settings.py       設定表、APEX 換算
             movie_settings.py        DataGroupMovie
-            recording.py             record, list, download
-            capture.py               tethered stills
-            ifd.py                   the wire encoding
+            recording.py             錄影、列舉、下載
+            capture.py               連機拍攝
+            ifd.py                   線上的編碼
                    │
                    ▼
               sigma-ptpy → ptpy → pyusb → libusb → Sigma fp
 ```
 
-USB PTP runs one transaction at a time, so camera access is serialised through a
-single worker. Requests carry a priority — a focus command beats a live-view
-frame — and stale live-view requests are dropped rather than queued. When an
-operation wedges, `/api/status` still answers and names the step it stalled on.
+USB PTP 一次只跑一個 transaction，所以相機存取全部序列化到單一 worker。請求帶著
+優先權 —— 對焦指令排在 live view 影格前面 —— 而過期的影格請求會被丟掉而不是排隊。
+某個操作卡住時，`/api/status` 仍然答得出來，並指出它卡在哪一步。
 
 ---
 
-## Contributing
+## 貢獻
 
-Most useful: hardware I do not have. Focus ranges, `GET /api/dump/info5` output,
-anything that behaves differently.
+最有用的是我沒有的硬體。對焦範圍、`GET /api/dump/info5` 的輸出、任何行為不一樣的
+東西。
 
-Corrections to [PROTOCOL.md](docs/PROTOCOL.md) especially — it was all measured
-on one body, and measured once is not the same as true.
+尤其是對 [PROTOCOL.md](docs/PROTOCOL.md) 的更正 —— 那全部是在一台機身上量的，
+而量過一次不等於為真。
 
 ---
 
-MIT — see [LICENSE](LICENSE). Not affiliated with SIGMA.
+MIT —— 見 [LICENSE](LICENSE)。與 SIGMA 無關。
