@@ -35,6 +35,17 @@ Not playing? [docs/demo.mp4](docs/demo.mp4)*
 > runtime dependency. What outlived it is
 > [the protocol documentation](#what-outlived-it) and the probes that produced
 > it. [The full autopsy](#why-it-is-not-the-plan-any-more).
+>
+> **Where the work went:**
+>
+> | | |
+> |---|---|
+> | Focus during recording, over the gimbal command set | [**ijigen/sigma-fp-gimbal-ai**](https://github.com/ijigen/sigma-fp-gimbal-ai) |
+> | Current direction — the firmware itself | [**ijigen/fpSup**](https://github.com/ijigen/fpSup) |
+>
+> The second pivot is the same lesson twice over: this repository ends where
+> black-box measurement ends, and the answers to what it could not settle turned
+> out to be readable in the firmware all along.
 
 ---
 
@@ -164,6 +175,27 @@ lens focus range from `GetCamCanSetInfo5`, turns out to be reachable by driving
 to each limit and reading back what the firmware clamps to.
 
 Zero dependency, not "mostly redundant".
+
+### Where it went
+
+That work became [**ijigen/sigma-fp-gimbal-ai**](https://github.com/ijigen/sigma-fp-gimbal-ai) —
+HDMI in, gimbal commands out, no tethering API anywhere in the loop.
+[docs/HANDOVER.md](docs/HANDOVER.md) is what was handed over to it: the macOS
+transport, the seven commands that make up the whole camera layer, and the traps
+that cost the most to find.
+
+Then it moved again. The questions this repository could not answer from the
+outside — which commands carry a data phase, what the focus driver does with a
+target that arrives mid-move, what else the camera will accept — are all readable
+in the firmware, and reading them is cheaper and safer than probing a camera that
+drops off the USB bus when you guess wrong. That work is
+[**ijigen/fpSup**](https://github.com/ijigen/fpSup);
+[docs/RE_REQUESTS.md](docs/RE_REQUESTS.md) is the list of questions it started
+from.
+
+Both pivots have the same shape. Every wrong conclusion recorded in
+[PROTOCOL.md](docs/PROTOCOL.md) came from measuring a black box and generalising;
+every one of them was settled, in the end, by reading something instead.
 
 ### What outlived it
 
