@@ -1,0 +1,8 @@
+# 影像與數值
+numpy
+pillow
+# 跟 bridge 的 HTTP / WebSocket 溝通
+aiohttp
+# macOS Vision 的臉／眼／人體偵測，以及 JPEG 解碼成 CGImage
+pyobjc-framework-Quartz
+pyobjc-framework-Vision
